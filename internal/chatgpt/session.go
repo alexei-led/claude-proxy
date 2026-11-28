@@ -4,7 +4,9 @@ package chatgpt
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -109,24 +111,35 @@ func (s *registration) apply(t tokenResponse) {
 	}
 }
 
-// Access returns a plan token. A shared lock allows ordinary requests to
+// Grant binds an access token to the registration that issued it.
+type Grant struct {
+	Token        string
+	HistoryScope string
+}
+
+func (s *registration) grant(dir string) Grant {
+	digest := sha256.Sum256([]byte(dir + "\x00" + s.Client + "\x00" + s.Subject))
+	return Grant{Token: s.Access, HistoryScope: hex.EncodeToString(digest[:16])}
+}
+
+// Access returns a plan grant. A shared lock allows ordinary requests to
 // proceed concurrently. A renewal re-reads under an exclusive lock because a
 // different broker generation may already have renewed the grant.
-func Access(ctx context.Context, dir string) (string, error) {
-	var access string
+func Access(ctx context.Context, dir string) (Grant, error) {
+	var access Grant
 	err := withRegistration(ctx, dir, false, func(_ *os.File, s *registration) error {
 		if !s.due(time.Now()) {
-			access = s.Access
+			access = s.grant(dir)
 		}
 		return nil
 	})
-	if err != nil || access != "" {
+	if err != nil || access.Token != "" {
 		return access, err
 	}
 	err = withRegistration(ctx, dir, true, func(f *os.File, s *registration) error {
 		now := time.Now()
 		if !s.due(now) {
-			access = s.Access
+			access = s.grant(dir)
 			return nil
 		}
 		if s.Client == "" || s.Subject == "" || s.Refresh == "" {
@@ -154,7 +167,7 @@ func Access(ctx context.Context, dir string) (string, error) {
 				return e
 			}
 			if time.Now().Before(s.Expires) {
-				access = s.Access
+				access = s.grant(dir)
 				return nil
 			}
 		}
@@ -168,7 +181,7 @@ func Access(ctx context.Context, dir string) (string, error) {
 		if err := save(f, s); err != nil {
 			return err
 		}
-		access = s.Access
+		access = s.grant(dir)
 		return nil
 	})
 	return access, err

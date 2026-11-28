@@ -86,6 +86,43 @@ claude-proxy run --config "$proxy_config" -- claude --model gpt-6.2-sol
 
 If your dotfiles provide **`ce mp`**, start a new `ce mp` session after applying the updated personal profile. For a deterministic first check, use the explicit launch above with automatic routing disabled. For automatic routing, add the same GPT ID to your `model-proxy-router.json` model catalog and select it in the desired route. Existing agents keep their current broker generation. [Router and proxy configuration](configuration.md#router-profile-selection)
 
+## Personal and work subscriptions in one broker
+
+Use a build that supports `upstream_model` and the [two-account profile](../examples/chatgpt-accounts.json) from the same revision. Each upstream names one registration directory. The model table maps each public ID to an upstream and the OpenAI model slug. Prefixes are ordinary text in exact IDs. A third subscription needs one more directory, upstream and model entry.
+
+From the checkout, complete the first-install instructions above to create the private broker key. Then run:
+
+```sh
+config_root="${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy"
+claude-proxy codex-login --account-dir "$config_root/accounts/work"
+proxy_config="$config_root/chatgpt-accounts.json"
+( set -C; umask 077; cat examples/chatgpt-accounts.json > "$proxy_config" )
+claude-proxy --config "$proxy_config" --check
+```
+
+Select the work account or workspace in the browser. The personal route uses the `accounts/personal` registration from step 2. If your work plan requires an organizational gateway, check whether your organization permits this direct OpenAI endpoint before enabling the work route. Codex CLI homes, router settings and credentials are independent of these registrations.
+
+Launch two Claude Code agents in separate terminals with the same config:
+
+```sh
+claude-proxy run --config "${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy/chatgpt-accounts.json" -- claude --model codex/gpt-6.2-sol
+```
+
+```sh
+claude-proxy run --config "${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy/chatgpt-accounts.json" -- claude --model codex-work/gpt-6.2-sol
+```
+
+For `ce mp`, merge the example's upstreams and models into the profile it loads. In the router catalog, copy your GPT model settings into two entries and set the following fields. In tier rules, `routes.<tier>.model` selects the router entry by its key.
+
+| Router model key | Router model `id` (proxy catalog ID) | `billing` | `account` |
+| --- | --- | --- | --- |
+| `codex` | `codex/gpt-6.2-sol` | `plan` | `codex` |
+| `codex-work` | `codex-work/gpt-6.2-sol` | `plan` | `codex-work` |
+
+The router's `account` field groups quota signals. The model ID determines which credential the proxy uses. The proxy returns upstream failures to the caller. If your router can choose an alternative model, limit its candidates to accounts permitted for the session. A shared broker key authorizes every route it exposes. For clients that must only use one account, use separate broker configs, ports and access keys.
+
+Switching the model in an existing conversation sends its visible history and tool results to the selected account. Start a new session to keep personal and work conversations separate. Broker-marked encrypted reasoning is replayed only within its original registration. Older unscoped reasoning is omitted on replay.
+
 ## Optional API keys
 
 | What you want to use | How to configure it | Where to check usage |
@@ -122,4 +159,4 @@ For OpenRouter, add the following members to the mixed profile. Save your **Open
 
 The ChatGPT plan route supports Messages requests with streaming or JSON replies and always streams from OpenAI. Its limits are 32 MiB per upstream event and 64 MiB per upstream stream. The plan endpoint does not accept a per-request output-token cap. The broker returns 404 for token counting on this route.
 
-The adapter preserves GPT reasoning for later GPT turns and removes its marked reasoning blocks when handing history to a native provider. Tool calls and results stay in the conversation. Histories created outside this broker or compacted by the client require a live compatibility check. [Verification coverage](verification.md)
+The adapter preserves GPT reasoning for later turns on the same registration and removes its marked reasoning blocks when handing history to a native provider. Tool calls and results stay in the conversation. Histories created outside this broker or compacted by the client require a live compatibility check. [Verification coverage](verification.md)

@@ -133,14 +133,14 @@ It uses system TLS trust and ignores ambient HTTP proxy variables.
 
 ### Models
 
-Each key in `models` is an exact, nonempty native API model ID.
+Each key in `models` is an exact, nonempty client-facing model ID.
 Each entry requires `upstream`, which names one configured upstream.
 An optional `display_name` changes only the catalog label.
 If that label is absent or empty, the catalog uses the ID.
 
-One native ID maps to one upstream per profile.
+For `chatgpt_plan`, optional `upstream_model` selects the OpenAI model sent to the provider. It defaults to the client-facing ID. Several explicit IDs may select the same GPT model on different accounts. The broker lists the configured IDs and echoes an alias in both streaming and JSON replies.
 Duplicate IDs are invalid, even if the upstreams differ.
-The proxy does not remove `[1m]` hints or substitute aliases.
+Native Messages routes forward the exact ID and reject `upstream_model`.
 Prices, capabilities, efforts and routing rules do not belong in this file.
 
 ## Authentication

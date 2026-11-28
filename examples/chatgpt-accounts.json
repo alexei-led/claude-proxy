@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "profile": "personal",
+  "listen": "127.0.0.1:43173",
+  "access_token_file": "secrets/chatgpt-demo-access.key",
+  "upstreams": {
+    "codex": {
+      "messages_url": "https://api.openai.com/v1/responses",
+      "auth": {
+        "mode": "chatgpt_plan",
+        "account_dir": "accounts/personal"
+      }
+    },
+    "codex-work": {
+      "messages_url": "https://api.openai.com/v1/responses",
+      "auth": {"mode": "chatgpt_plan", "account_dir": "accounts/work"}
+    },
+    "anthropic": {
+      "messages_url": "https://api.anthropic.com/v1/messages",
+      "auth": {"mode": "oauth_passthrough"},
+      "count_tokens_url": "https://api.anthropic.com/v1/messages/count_tokens"
+    }
+  },
+  "models": {
+    "codex/gpt-6.2-sol": {"upstream": "codex", "upstream_model": "gpt-6.2-sol", "display_name": "Codex Personal · GPT"},
+    "codex-work/gpt-6.2-sol": {"upstream": "codex-work", "upstream_model": "gpt-6.2-sol", "display_name": "Codex Work · GPT"},
+    "claude-opus-5-5": {"upstream": "anthropic", "display_name": "Opus via Claude subscription"}
+  }
+}

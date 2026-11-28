@@ -115,7 +115,7 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	add("model", w.model)
 	add("upstream", w.upstream)
 	if w.forwarded {
-		add("forwarded_model", modelLabel(w.model)) // omit truncated or unsafe display labels
+		add("forwarded_model", w.forwardedModel)
 	}
 	add("header_reported_model", w.headerModel)
 	add("category", w.category)
@@ -128,7 +128,11 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	}
 	add("upstream_request_id", w.requestID)
 	if tap := w.usage; tap != nil {
-		add("body_reported_model", tap.model)
+		reported := tap.model
+		if w.planAlias != "" {
+			reported = w.planReportedModel
+		}
+		add("body_reported_model", reported)
 		add("error_type", tap.errorType)
 		add("stop_reason", tap.stopReason)
 		if tap.seen {

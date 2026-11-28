@@ -7,6 +7,8 @@ import (
 	"testing"
 )
 
+const nativeReference = `"upstream":"native"`
+
 const testRouterProvider = "model-proxy-glm"
 
 func writeFixture(t *testing.T, name, value string, mode os.FileMode) string {
@@ -67,11 +69,12 @@ func TestConfig(t *testing.T) {
 		{"http remote", "http://127.0.0.1:12345/native/messages", "http://example.invalid/v1/messages", false},
 		{"url query", "/native/messages", "/native/messages?secret=bad", false},
 		{"url userinfo", "http://127.0.0.1", "http://user@127.0.0.1", false},
-		{"missing reference", `"upstream":"native"`, `"upstream":"missing"`, false},
+		{"missing reference", nativeReference, `"upstream":"missing"`, false},
+		{"native upstream model", nativeReference, `"upstream":"native","upstream_model":"gpt"`, false},
 		{"empty id", "exact-model", "", false},
 		{"invalid UTF8", "exact-model", "exact-\xff", false},
 		{"duplicate model id", `"exact-model":{"upstream":"native"}`, `"exact-model":{"upstream":"native"},"exact-model":{"upstream":"native"}`, false},
-		{"model field case", `"upstream":"native"`, `"Upstream":"native"`, false},
+		{"model field case", nativeReference, `"Upstream":"native"`, false},
 		{"mode", "oauth_passthrough", "magic", false},
 		{"inline secret", oauthFragment, `"mode":"bearer","key":"bad"`, false},
 		{"contradiction", oauthFragment, `"mode":"oauth_passthrough","key_file":"unused"`, false},

@@ -174,6 +174,7 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		return
 	}
 	w.model = boundedLabel(id)
+	w.forwardedModel = modelLabel(id)
 	w.upstream = entry.label
 	target := entry.upstream.messages
 	if kind == kindCountTokens {
@@ -184,7 +185,8 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		return
 	}
 	if entry.upstream.mode == planMode {
-		s.servePlan(w, r, id, entry.upstream, body)
+		w.forwardedModel = modelLabel(entry.upstreamModel)
+		s.servePlan(w, r, id, entry, body)
 		return
 	}
 	if entry.upstream.mode == authOAuth {

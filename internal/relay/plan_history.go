@@ -11,6 +11,7 @@ import (
 // produced by this adapter, so native providers never receive Codex reasoning
 // or a synthetic CLIProxyAPI commentary marker. Claude Code retains the tagged
 // block in its own history, allowing a later GPT turn to recover the original.
+const planScopedPrefix = "claude-proxy:codex:v2:"
 const planSignaturePrefix = "claude-proxy:codex:v1:"
 
 type historyEdit func(json.RawMessage) (json.RawMessage, bool)
@@ -71,7 +72,7 @@ type historyBlock struct {
 	Signature string `json:"signature"`
 }
 
-func signBlock(raw json.RawMessage, wantType string) (json.RawMessage, bool) {
+func signBlock(raw json.RawMessage, wantType, prefix string) (json.RawMessage, bool) {
 	var block historyBlock
 	if json.Unmarshal(raw, &block) != nil || block.Type != wantType {
 		return raw, false
@@ -80,7 +81,7 @@ func signBlock(raw json.RawMessage, wantType string) (json.RawMessage, bool) {
 	if !ok {
 		return raw, false
 	}
-	tag, _ := json.Marshal(planSignaturePrefix + block.Signature)
+	tag, _ := json.Marshal(prefix + block.Signature)
 	for i, field := range fields {
 		if field.key == "signature" {
 			fields[i].value = tag
@@ -90,29 +91,28 @@ func signBlock(raw json.RawMessage, wantType string) (json.RawMessage, bool) {
 	return encodeObject(append(fields, member{key: "signature", value: tag})), true
 }
 
-func markPlanJSON(out []byte) []byte {
+func markPlanJSON(out []byte, prefix string) []byte {
 	updated, _ := editHistoryField(out, "content", func(content json.RawMessage) (json.RawMessage, bool) {
-		return editHistoryList(content, func(block json.RawMessage) (json.RawMessage, bool) { return signBlock(block, "thinking") })
+		return editHistoryList(content, func(block json.RawMessage) (json.RawMessage, bool) { return signBlock(block, "thinking", prefix) })
 	})
 	return updated
 }
 
-func planInputHistory(body []byte) []byte  { return rewritePlanHistory(body, false) }
-func nativePlanHistory(body []byte) []byte { return rewritePlanHistory(body, true) }
+func nativePlanHistory(body []byte) []byte { return rewritePlanHistory(body, "") }
 
-func rewritePlanHistory(body []byte, native bool) []byte {
+func rewritePlanHistory(body []byte, prefix string) []byte {
 	// Most requests have no wrapped signature. Escaped Unicode may represent
 	// the prefix, so take the structural path for that uncommon encoding too.
-	if !bytes.Contains(body, []byte(planSignaturePrefix)) && !bytes.Contains(body, []byte(`\u`)) {
+	if !bytes.Contains(body, []byte("claude-proxy:codex:")) && !bytes.Contains(body, []byte(`\u`)) {
 		return body
 	}
 	edited, _ := editHistoryField(body, "messages", func(raw json.RawMessage) (json.RawMessage, bool) {
-		return editHistoryList(raw, func(message json.RawMessage) (json.RawMessage, bool) { return editPlanMessage(message, native) })
+		return editHistoryList(raw, func(message json.RawMessage) (json.RawMessage, bool) { return editPlanMessage(message, prefix) })
 	})
 	return edited
 }
 
-func editPlanMessage(message json.RawMessage, native bool) (json.RawMessage, bool) {
+func editPlanMessage(message json.RawMessage, prefix string) (json.RawMessage, bool) {
 	var kind struct {
 		Role string `json:"role"`
 	}
@@ -121,7 +121,7 @@ func editPlanMessage(message json.RawMessage, native bool) (json.RawMessage, boo
 	}
 	var empty bool
 	next, changed := editHistoryField(message, "content", func(content json.RawMessage) (json.RawMessage, bool) {
-		blocks, modified := editHistoryList(content, func(raw json.RawMessage) (json.RawMessage, bool) { return editReplayBlock(raw, native) })
+		blocks, modified := editHistoryList(content, func(raw json.RawMessage) (json.RawMessage, bool) { return editReplayBlock(raw, prefix) })
 		empty = modified && bytes.Equal(blocks, []byte("[]"))
 		return blocks, modified
 	})
@@ -131,16 +131,16 @@ func editPlanMessage(message json.RawMessage, native bool) (json.RawMessage, boo
 	return next, changed
 }
 
-func editReplayBlock(raw json.RawMessage, native bool) (json.RawMessage, bool) {
+func editReplayBlock(raw json.RawMessage, prefix string) (json.RawMessage, bool) {
 	var block historyBlock
 	if json.Unmarshal(raw, &block) != nil || block.Type != "thinking" {
 		return raw, false
 	}
-	sig, ok := strings.CutPrefix(block.Signature, planSignaturePrefix)
-	if !ok {
+	if !strings.HasPrefix(block.Signature, planSignaturePrefix) && !strings.HasPrefix(block.Signature, planScopedPrefix) {
 		return raw, false
 	}
-	if native {
+	sig, matches := strings.CutPrefix(block.Signature, prefix)
+	if prefix == "" || !matches {
 		return nil, true
 	}
 	return editHistoryField(raw, "signature", func(json.RawMessage) (json.RawMessage, bool) {
@@ -153,11 +153,27 @@ func editReplayBlock(raw json.RawMessage, native bool) (json.RawMessage, bool) {
 // serializes content blocks. Some reasoning summaries have no upstream
 // signature. Mark those before their block closes, too.
 type planStreamHistory struct {
+	alias    string
+	prefix   string
 	unsigned bool
 }
 
-func (h *planStreamHistory) mark(chunk []byte) []byte {
-	if !bytes.Contains(chunk, []byte("content_block_")) {
+// message preserves the upstream model for attribution while returning the
+// selected catalog ID to clients that reuse the response model on later turns.
+func (h *planStreamHistory) message(raw []byte, w *responseSummary) []byte {
+	if h.alias == "" {
+		return raw
+	}
+	updated, _ := editHistoryField(raw, "model", func(value json.RawMessage) (json.RawMessage, bool) {
+		w.planReportedModel = bodyReportedModel(value)
+		encoded, _ := json.Marshal(h.alias)
+		return encoded, true
+	})
+	return updated
+}
+
+func (h *planStreamHistory) mark(chunk []byte, w *responseSummary) []byte {
+	if !bytes.Contains(chunk, []byte("content_block_")) && (h.alias == "" || !bytes.Contains(chunk, []byte("event: message_start"))) {
 		return chunk
 	}
 	var out bytes.Buffer
@@ -165,6 +181,15 @@ func (h *planStreamHistory) mark(chunk []byte) []byte {
 		name, data, ok := bytes.Cut(frame, []byte("\ndata: "))
 		if ok {
 			switch string(name) {
+			case "event: message_start":
+				if h.alias != "" {
+					signed, _ := editHistoryField(bytes.TrimSpace(data), "message", func(raw json.RawMessage) (json.RawMessage, bool) { return h.message(raw, w), true })
+					out.Write(name)
+					out.WriteString("\ndata: ")
+					out.Write(signed)
+					out.WriteString("\n\n")
+					continue
+				}
 			case "event: content_block_start":
 				var e struct {
 					Block historyBlock `json:"content_block"`
@@ -172,7 +197,7 @@ func (h *planStreamHistory) mark(chunk []byte) []byte {
 				h.unsigned = json.Unmarshal(data, &e) == nil && e.Block.Type == "thinking"
 			case "event: content_block_delta":
 				if bytes.Contains(data, []byte("signature_delta")) {
-					signed, edited := editHistoryField(bytes.TrimSpace(data), "delta", func(raw json.RawMessage) (json.RawMessage, bool) { return signBlock(raw, "signature_delta") })
+					signed, edited := editHistoryField(bytes.TrimSpace(data), "delta", func(raw json.RawMessage) (json.RawMessage, bool) { return signBlock(raw, "signature_delta", h.prefix) })
 					if edited {
 						h.unsigned = false
 						out.Write(name)
@@ -188,7 +213,7 @@ func (h *planStreamHistory) mark(chunk []byte) []byte {
 						Index int `json:"index"`
 					}
 					if json.Unmarshal(data, &e) == nil {
-						_, _ = fmt.Fprintf(&out, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"signature_delta\",\"signature\":%q}}\n\n", e.Index, planSignaturePrefix)
+						_, _ = fmt.Fprintf(&out, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"signature_delta\",\"signature\":%q}}\n\n", e.Index, h.prefix)
 					}
 					h.unsigned = false
 				}

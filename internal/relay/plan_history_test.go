@@ -29,26 +29,32 @@ func TestPlanHistoryCrossProviderToolTurn(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		out := httptest.NewRecorder()
 		writer := &responseSummary{ResponseWriter: out}
-		if err := writePlanEvents(t.Context(), writer, strings.NewReader(events), testModel, []byte(planBody), nil, stream); err != nil {
+		if err := writePlanEvents(t.Context(), writer, strings.NewReader(events), testModel, []byte(planBody), nil, stream, planScopedPrefix+"one:"); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(out.Body.String(), planSignaturePrefix+sig) {
+		if !strings.Contains(out.Body.String(), planScopedPrefix+"one:"+sig) {
 			t.Fatal("signature marker missing from translated plan response")
 		}
 		if !stream {
 			history = `{"model":"exact-model","messages":[{"role":"user","content":"read file"},` + out.Body.String() + `,` + historyResult + `]}`
 		}
 	}
-	if !strings.Contains(history, planSignaturePrefix+sig) {
+	if !strings.Contains(history, planScopedPrefix+"one:"+sig) {
 		t.Fatal("Codex output was not namespaced")
 	}
-	converted, err := planRequest(t.Context(), testModel, planInputHistory([]byte(history)))
+	converted, err := planRequest(t.Context(), testModel, rewritePlanHistory([]byte(history), planScopedPrefix+"one:"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{`"encrypted_content":"` + sig + `"`, `"type":"function_call"`, `"type":"function_call_output"`, `"call_id":"call_read"`} {
 		if !bytes.Contains(converted, []byte(want)) {
 			t.Fatalf("missing %s in %s", want, converted)
+		}
+	}
+	for _, other := range []string{planScopedPrefix + "two:", ""} {
+		replay := string(rewritePlanHistory([]byte(history), other))
+		if strings.Contains(replay, sig) || strings.Contains(replay, `"thinking"`) || !strings.Contains(replay, `"tool_use"`) || !strings.Contains(replay, historyResult) {
+			t.Fatalf("wrong reasoning or tool history on account switch: %s", replay)
 		}
 	}
 	var received []byte
@@ -93,13 +99,13 @@ func TestPlanHistoryStreamSignatures(t *testing.T) {
 	const signature = "event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":3,"delta":{"type":"signature_delta","signature":"encrypted"}}` + "\n\n"
 	const stop = "event: content_block_stop\ndata: " + `{"type":"content_block_stop","index":3}` + "\n\n"
 	for _, upstream := range []string{"", "encrypted"} {
-		var stream planStreamHistory
+		stream := planStreamHistory{prefix: planScopedPrefix + "one:"}
 		frame := start
 		if upstream != "" {
 			frame += signature
 		}
-		out := string(stream.mark([]byte(frame))) + string(stream.mark([]byte(stop)))
-		if strings.Count(out, planSignaturePrefix) != 1 || !strings.Contains(out, planSignaturePrefix+upstream) || !strings.HasSuffix(out, stop) {
+		out := string(stream.mark([]byte(frame), nil)) + string(stream.mark([]byte(stop), nil))
+		if strings.Count(out, planScopedPrefix) != 1 || !strings.Contains(out, planScopedPrefix+"one:"+upstream) || !strings.HasSuffix(out, stop) {
 			t.Fatalf("signature/stop order: %s", out)
 		}
 		for line := range strings.SplitSeq(out, "\n") {

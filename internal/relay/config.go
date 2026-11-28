@@ -42,8 +42,9 @@ type upstreamConfig struct {
 	Retry          *retryConfig `json:"retry,omitempty"`
 }
 type modelConfig struct {
-	Upstream    string `json:"upstream"`
-	DisplayName string `json:"display_name,omitempty"`
+	UpstreamModel *string `json:"upstream_model,omitempty"`
+	Upstream      string  `json:"upstream"`
+	DisplayName   string  `json:"display_name,omitempty"`
 }
 type runtimeConfig struct {
 	IdleTimeout           string `json:"idle_timeout,omitempty"`
@@ -71,9 +72,10 @@ type upstream struct {
 	attempts   int // total tries per request; 0 or 1 means no retry
 }
 type model struct {
-	upstream    *upstream
-	label       string
-	displayName string
+	upstreamModel string
+	upstream      *upstream
+	label         string
+	displayName   string
 }
 
 // Config is a validated, immutable snapshot of one profile.
@@ -172,7 +174,14 @@ func LoadConfig(path string) (*Config, error) {
 		if id == "" || !ok {
 			return nil, errors.New("empty model ID or missing upstream reference")
 		}
-		config.models[id] = model{upstream: route, label: entry.Upstream, displayName: entry.DisplayName}
+		upstreamID := id
+		if entry.UpstreamModel != nil {
+			upstreamID = *entry.UpstreamModel
+			if route.mode != planMode || modelLabel(upstreamID) == "" || modelLabel(id) == "" {
+				return nil, errors.New("upstream_model requires a chatgpt_plan route and valid model IDs")
+			}
+		}
+		config.models[id] = model{upstreamModel: upstreamID, upstream: route, label: entry.Upstream, displayName: entry.DisplayName}
 	}
 	keys := make(map[string]string, len(compiled))
 	for name, entry := range compiled {
@@ -365,7 +374,7 @@ func validateConfigJSON(body []byte) error {
 	}
 	for _, v := range models {
 		entry, isObject := v.(map[string]any)
-		if !isObject || !onlyFields(entry, "upstream", "display_name") {
+		if !isObject || !onlyFields(entry, "upstream", "display_name", "upstream_model") {
 			return errors.New("unknown model fields")
 		}
 	}

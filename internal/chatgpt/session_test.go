@@ -66,7 +66,7 @@ func TestRefreshSharesRotatingGrant(t *testing.T) {
 	for range 6 {
 		wg.Go(func() {
 			access, err := Access(t.Context(), dir)
-			if err != nil || access != "new-access" {
+			if err != nil || access.Token != "new-access" {
 				t.Errorf("refresh: %v", err)
 			}
 		})
@@ -158,7 +158,7 @@ func TestLoginAndPlanPermission(t *testing.T) {
 				t.Fatalf("login: %v", err)
 			}
 			access, err := Access(ctx, dir)
-			if deny && err == nil || !deny && (err != nil || access != "demo-access") {
+			if deny && err == nil || !deny && (err != nil || access.Token != "demo-access") {
 				t.Fatalf("account access: %v", err)
 			}
 		})
@@ -187,7 +187,7 @@ func TestRefreshAdmissionFailurePreservesGrant(t *testing.T) {
 	})
 	for range 3 {
 		value, err := Access(t.Context(), dir)
-		if err != nil || value != "valid" {
+		if err != nil || value.Token != "valid" {
 			t.Fatalf("unexpired access during throttle: %v", err)
 		}
 	}
@@ -270,5 +270,18 @@ func TestCredentialStoreValidation(t *testing.T) {
 	}
 	if err := withRegistration(t.Context(), dir, false, func(*os.File, *registration) error { t.Fatal("public credential file reached caller"); return nil }); err == nil {
 		t.Fatal("accepted broadly readable record")
+	}
+}
+
+func TestHistoryScopeFollowsRegistration(t *testing.T) {
+	s := registration{Client: testClientID, Subject: testSubject, Access: "first"}
+	scope := s.grant("personal").HistoryScope
+	s.Access = "rotated"
+	if scope == "" || s.grant("personal").HistoryScope != scope || s.grant("work").HistoryScope == scope {
+		t.Fatal("scope must survive refresh and distinguish account directories")
+	}
+	s.Subject = "other"
+	if s.grant("personal").HistoryScope == scope {
+		t.Fatal("scope survived an account change")
 	}
 }
