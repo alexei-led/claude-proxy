@@ -63,17 +63,19 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 	}
 	stamp := time.Now()
 	_ = os.Chtimes(lockPath, stamp, stamp)
-	held, err := os.Stat(lockPath)
+	// Keep the acquired directory open: its inode cannot be recycled while the
+	// descriptor is held, so a replacement directory always compares unequal.
+	owned, err := os.Open(lockPath) // #nosec G304 -- the lock path is derived from the validated credential file.
 	if err != nil {
 		_ = os.Remove(lockPath)
 		return nil, ErrCodexUnavailable
 	}
-	stat, ok := held.Sys().(*syscall.Stat_t)
-	if !ok {
+	held, err := owned.Stat()
+	if err != nil {
+		_ = owned.Close()
 		_ = os.Remove(lockPath)
 		return nil, ErrCodexUnavailable
 	}
-	ino := stat.Ino
 	var mu sync.Mutex
 	last := stamp
 	stop := make(chan struct{})
@@ -88,7 +90,7 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 				return
 			case now := <-ticker.C:
 				info, statErr := os.Stat(lockPath)
-				if statErr != nil || !sameInode(info, ino) {
+				if statErr != nil || !sameFile(info, held) {
 					// Pi reclaimed the lock; stop touching its directory.
 					return
 				}
@@ -103,24 +105,29 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 	release := func() {
 		close(stop)
 		<-done
+		defer func() { _ = owned.Close() }()
 		mu.Lock()
-		held := last
+		lastRenewal := last
 		mu.Unlock()
 		info, err := os.Stat(lockPath)
-		if err != nil || !sameInode(info, ino) {
+		if err != nil || !sameFile(info, held) {
 			return
 		}
-		if !info.ModTime().After(held) {
+		if !info.ModTime().After(lastRenewal) {
 			_ = os.Remove(lockPath)
 		}
 	}
 	return release, nil
 }
 
-// sameInode reports whether info still names the lock directory we acquired.
-func sameInode(info os.FileInfo, ino uint64) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && stat.Ino == ino
+// sameFile reports whether info still names the held lock directory.
+func sameFile(info, held os.FileInfo) bool {
+	a, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	b, ok := held.Sys().(*syscall.Stat_t)
+	return ok && a.Dev == b.Dev && a.Ino == b.Ino
 }
 
 // lockCodexCredential matches the Codex CLI OAuth refresh lock on auth.json.lock.
