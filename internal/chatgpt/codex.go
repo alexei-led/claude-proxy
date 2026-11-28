@@ -10,11 +10,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -22,7 +24,10 @@ import (
 const (
 	codexClientID       = "app_EMoamEEZ73f0CkXaXp7hrann" // #nosec G101 -- public OAuth client identifier.
 	codexRefreshSkew    = 5 * time.Minute
+	codexRefreshRetry   = 15 * time.Second
 	codexRequestTimeout = 30 * time.Second
+	credentialReadTries = 3
+	credentialReadPoll  = 10 * time.Millisecond
 	grantTypeField      = "grant_type"
 	contentTypeHeader   = "Content-Type"
 	jsonMediaType       = "application/json"
@@ -82,6 +87,7 @@ type CodexSource struct {
 	tokenURL   string
 	client     *http.Client
 	mu         sync.Mutex
+	retryAfter time.Time
 }
 
 // NewCodexSource validates the selected credential without contacting OpenAI.
@@ -90,11 +96,7 @@ func NewCodexSource(path, credential string) (*CodexSource, error) {
 	if path == "" {
 		return nil, errors.New("codex credential file is required")
 	}
-	body, err := readCredentialFile(path)
-	if err != nil {
-		return nil, err
-	}
-	parsed, err := parseCodexCredential(body, credential)
+	parsed, err := readCodexCredential(path, credential)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +125,7 @@ func (s *CodexSource) Access(ctx context.Context) (CodexGrant, error) {
 	if !credential.due(time.Now()) {
 		return s.grant(credential), nil
 	}
-	credential, err = s.renew(ctx)
+	credential, err = s.renew(ctx, credential)
 	if err != nil {
 		return CodexGrant{}, err
 	}
@@ -131,48 +133,108 @@ func (s *CodexSource) Access(ctx context.Context) (CodexGrant, error) {
 }
 
 func (s *CodexSource) current() (codexCredential, error) {
-	body, err := readCredentialFile(s.file)
-	if err != nil {
-		return codexCredential{}, ErrCodexCredentials
-	}
-	credential, err := parseCodexCredential(body, s.credential)
+	credential, err := readCodexCredential(s.file, s.credential)
 	if err != nil || credential.format != s.format {
 		return codexCredential{}, ErrCodexCredentials
 	}
 	return credential, nil
 }
 
-func (s *CodexSource) renew(ctx context.Context) (codexCredential, error) {
+// readCodexCredential retries a parse failure because Pi rewrites auth.json in
+// place: a read during that write can see an empty or partial document.
+func readCodexCredential(path, selection string) (codexCredential, error) {
+	var last error
+	for attempt := range credentialReadTries {
+		body, err := readCredentialFile(path)
+		if err == nil {
+			var credential codexCredential
+			credential, err = parseCodexCredential(body, selection)
+			if err == nil {
+				return credential, nil
+			}
+		}
+		last = err
+		if attempt+1 < credentialReadTries {
+			time.Sleep(credentialReadPoll)
+		}
+	}
+	return codexCredential{}, last
+}
+
+func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (codexCredential, error) {
+	now := time.Now()
+	if now.Before(s.retryAfter) {
+		if now.Before(credential.expires) {
+			return credential, nil
+		}
+		return codexCredential{}, ErrCodexUnavailable
+	}
 	unlock, err := lockCredential(ctx, s.file, s.format)
 	if err != nil {
+		// An unusable or contended lock must not reject a still-valid token.
+		if errors.Is(err, ErrCodexUnavailable) && time.Now().Before(credential.expires) {
+			return credential, nil
+		}
 		return codexCredential{}, err
 	}
 	defer unlock()
-	credential, err := s.current()
+	credential, err = s.current()
 	if err != nil {
 		return codexCredential{}, err
 	}
 	if !credential.due(time.Now()) {
 		return credential, nil
 	}
+	// A caller that has already gone away must not start another exchange.
+	if err = ctx.Err(); err != nil {
+		return codexCredential{}, err
+	}
 	if err = requireWritable(s.file); err != nil {
+		// An unwritable store cannot be renewed; use the token until it expires.
+		if time.Now().Before(credential.expires) {
+			return credential, nil
+		}
 		return codexCredential{}, ErrCodexCredentials
 	}
 	tokens, err := s.exchange(ctx, credential.refresh)
 	if err != nil {
+		if errors.Is(err, ErrCodexCredentials) {
+			// The owning tool may have rotated the grant before our exchange.
+			if rotated, ok := s.rotated(credential.refresh); ok {
+				return rotated, nil
+			}
+		}
+		if errors.Is(err, ErrCodexUnavailable) {
+			s.retryAfter = time.Now().Add(codexRefreshRetry)
+			if time.Now().Before(credential.expires) {
+				return credential, nil
+			}
+		}
 		return codexCredential{}, err
 	}
 	account, _, err := tokenIdentity(tokens.access)
-	if err != nil || account == "" || account != credential.account {
+	if err != nil || account == "" {
 		return codexCredential{}, ErrCodexCredentials
 	}
+	// The token response is authoritative: adopt its account and persist it
+	// before returning, so a rotated grant is never left only in memory.
 	credential.access = tokens.access
 	credential.refresh = tokens.refresh
+	credential.account = account
 	credential.expires = tokens.expires
 	if err = s.persist(credential, tokens.id); err != nil {
 		return codexCredential{}, err
 	}
 	return credential, nil
+}
+
+// rotated reports a grant another process persisted after we read ours.
+func (s *CodexSource) rotated(spent string) (codexCredential, bool) {
+	credential, err := s.current()
+	if err != nil || credential.refresh == spent || !time.Now().Before(credential.expires) {
+		return codexCredential{}, false
+	}
+	return credential, true
 }
 
 func (s *CodexSource) exchange(ctx context.Context, refresh string) (codexTokens, error) {
@@ -193,9 +255,16 @@ func (s *CodexSource) exchange(ctx context.Context, refresh string) (codexTokens
 	}
 	req.Header.Set(contentTypeHeader, "application/x-www-form-urlencoded")
 	req.GetBody = nil
-	resp, err := s.client.Do(req)
+	// A failed dial or TLS handshake cannot have spent the rotating grant, but
+	// a reply lost after connection establishment may have spent it.
+	var connected atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+	resp, err := s.client.Do(req.WithContext(httptrace.WithClientTrace(requestContext, trace)))
 	if err != nil {
-		return codexTokens{}, ErrCodexUnavailable
+		if !connected.Load() {
+			return codexTokens{}, ErrCodexUnavailable
+		}
+		return codexTokens{}, ErrCodexCredentials
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
@@ -211,8 +280,12 @@ func (s *CodexSource) exchange(ctx context.Context, refresh string) (codexTokens
 		ID        string `json:"id_token"`
 		ExpiresIn int64  `json:"expires_in"`
 	}
-	if json.Unmarshal(body, &response) != nil || response.Access == "" || response.Refresh == "" || response.ExpiresIn <= 0 {
+	if json.Unmarshal(body, &response) != nil || response.Access == "" || response.ExpiresIn <= 0 {
 		return codexTokens{}, ErrCodexCredentials
+	}
+	// Codex keeps the previous refresh token when the response omits a rotation.
+	if response.Refresh == "" {
+		response.Refresh = refresh
 	}
 	return codexTokens{
 		access: response.Access, refresh: response.Refresh, id: response.ID,
@@ -247,7 +320,7 @@ func (s *CodexSource) updateDocument(document map[string]json.RawMessage, creden
 	case codexCLIFormat:
 		var tokens map[string]json.RawMessage
 		raw, ok := document["tokens"]
-		if !ok || json.Unmarshal(raw, &tokens) != nil {
+		if !ok || json.Unmarshal(raw, &tokens) != nil || tokens == nil {
 			return ErrCodexCredentials
 		}
 		tokens["access_token"] = encodeJSON(credential.access)
@@ -265,7 +338,7 @@ func (s *CodexSource) updateDocument(document map[string]json.RawMessage, creden
 	case piAuthFormat:
 		var entry map[string]json.RawMessage
 		raw, ok := document[s.credential]
-		if !ok || json.Unmarshal(raw, &entry) != nil {
+		if !ok || json.Unmarshal(raw, &entry) != nil || entry == nil {
 			return ErrCodexCredentials
 		}
 		entry["access"] = encodeJSON(credential.access)
@@ -291,48 +364,25 @@ func (s *CodexSource) grant(credential codexCredential) CodexGrant {
 	}
 }
 
+type codexLogin struct {
+	AuthMode string  `json:"auth_mode"`
+	APIKey   *string `json:"OPENAI_API_KEY"`
+	Tokens   struct {
+		Access     string `json:"access_token"`
+		Refresh    string `json:"refresh_token"`
+		AccountID  string `json:"account_id"`
+		Provenance struct {
+			ClientID string `json:"client_id"`
+			Issuer   string `json:"issuer"`
+		} `json:"oauth_provenance"`
+	} `json:"tokens"`
+}
+
 func parseCodexCredential(body []byte, selection string) (codexCredential, error) {
-	var cli struct {
-		AuthMode string `json:"auth_mode"`
-		Tokens   struct {
-			Access     string `json:"access_token"`
-			Refresh    string `json:"refresh_token"`
-			AccountID  string `json:"account_id"`
-			Provenance struct {
-				ClientID string `json:"client_id"`
-			} `json:"oauth_provenance"`
-		} `json:"tokens"`
-	}
-	if json.Unmarshal(body, &cli) == nil && cli.AuthMode != "" {
-		if cli.AuthMode != chatgptAuthMode {
-			return codexCredential{}, errors.New("codex credential is not a ChatGPT plan login")
-		}
-		if selection != "" {
-			return codexCredential{}, errors.New("a credential key applies only to a Pi auth file")
-		}
-		if cli.Tokens.Access == "" || cli.Tokens.Refresh == "" {
-			return codexCredential{}, errors.New("codex credential is incomplete")
-		}
-		if cli.Tokens.Provenance.ClientID != "" && cli.Tokens.Provenance.ClientID != codexClientID {
-			return codexCredential{}, errors.New("unsupported Codex OAuth client")
-		}
-		account, expires, err := tokenIdentity(cli.Tokens.Access)
-		if err != nil || expires.IsZero() {
-			return codexCredential{}, errors.New("codex access token has no expiry")
-		}
-		if cli.Tokens.AccountID != "" && account != "" && cli.Tokens.AccountID != account {
-			return codexCredential{}, errors.New("codex credential account mismatch")
-		}
-		if account == "" {
-			account = cli.Tokens.AccountID
-		}
-		if account == "" {
-			return codexCredential{}, errors.New("codex credential is incomplete")
-		}
-		return codexCredential{
-			access: cli.Tokens.Access, refresh: cli.Tokens.Refresh,
-			account: account, expires: expires, format: codexCLIFormat,
-		}, nil
+	var cli codexLogin
+	// Codex accepts a legacy token envelope without auth_mode.
+	if json.Unmarshal(body, &cli) == nil && (cli.AuthMode != "" || cli.Tokens.Access != "") {
+		return parseCodexLogin(cli, selection)
 	}
 	if selection == "" {
 		return codexCredential{}, errors.New("a Pi credential key is required")
@@ -361,6 +411,47 @@ func parseCodexCredential(body []byte, selection string) (codexCredential, error
 	return codexCredential{
 		access: entry.Access, refresh: entry.Refresh, account: entry.AccountID,
 		expires: time.UnixMilli(entry.Expires), format: piAuthFormat,
+	}, nil
+}
+
+// parseCodexLogin validates a Codex CLI login. An API key takes precedence over
+// tokens when no mode is recorded, and an explicit OAuth authority must be the
+// public issuer this fixed-endpoint route exchanges with.
+func parseCodexLogin(cli codexLogin, selection string) (codexCredential, error) {
+	if cli.AuthMode != "" && cli.AuthMode != chatgptAuthMode {
+		return codexCredential{}, errors.New("codex credential is not a ChatGPT plan login")
+	}
+	if cli.AuthMode == "" && cli.APIKey != nil && *cli.APIKey != "" {
+		return codexCredential{}, errors.New("codex credential is not a ChatGPT plan login")
+	}
+	if selection != "" {
+		return codexCredential{}, errors.New("a credential key applies only to a Pi auth file")
+	}
+	if cli.Tokens.Access == "" || cli.Tokens.Refresh == "" {
+		return codexCredential{}, errors.New("codex credential is incomplete")
+	}
+	if cli.Tokens.Provenance.ClientID != "" && cli.Tokens.Provenance.ClientID != codexClientID {
+		return codexCredential{}, errors.New("unsupported Codex OAuth client")
+	}
+	if recorded := strings.TrimSuffix(cli.Tokens.Provenance.Issuer, "/"); recorded != "" && recorded != issuer {
+		return codexCredential{}, errors.New("unsupported Codex OAuth issuer")
+	}
+	account, expires, err := tokenIdentity(cli.Tokens.Access)
+	if err != nil || expires.IsZero() {
+		return codexCredential{}, errors.New("codex access token has no expiry")
+	}
+	if cli.Tokens.AccountID != "" && account != "" && cli.Tokens.AccountID != account {
+		return codexCredential{}, errors.New("codex credential account mismatch")
+	}
+	if account == "" {
+		account = cli.Tokens.AccountID
+	}
+	if account == "" {
+		return codexCredential{}, errors.New("codex credential is incomplete")
+	}
+	return codexCredential{
+		access: cli.Tokens.Access, refresh: cli.Tokens.Refresh,
+		account: account, expires: expires, format: codexCLIFormat,
 	}, nil
 }
 
@@ -433,6 +524,17 @@ func requireWritable(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
 		return errors.New("credential file is not writable")
+	}
+	// The write path creates and renames a temp file in this directory; prove it
+	// can, so a single-use refresh token is never spent on an unpersistable grant.
+	probe, err := os.CreateTemp(filepath.Dir(path), ".credential-probe-*")
+	if err != nil {
+		return errors.New("credential directory is not writable")
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	if err = os.Remove(name); err != nil {
+		return errors.New("credential directory is not writable")
 	}
 	return nil
 }

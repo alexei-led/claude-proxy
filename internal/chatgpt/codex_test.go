@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +29,7 @@ const (
 	authModeField      = "auth_mode"
 	tokensField        = "tokens"
 	accessTokenField   = "access_token"
+	issuerField        = "issuer"
 	typeField          = "type"
 )
 
@@ -45,9 +48,14 @@ func codexJWT(t *testing.T, account string, expires time.Time) string {
 
 func piStore(t *testing.T, path, access string, expires time.Time) {
 	t.Helper()
+	piStoreWith(t, path, access, codexTestRefresh, expires)
+}
+
+func piStoreWith(t *testing.T, path, access, refresh string, expires time.Time) {
+	t.Helper()
 	document := map[string]any{
 		piSelection: map[string]any{
-			typeField: oauthType, "access": access, "refresh": codexTestRefresh,
+			typeField: oauthType, "access": access, "refresh": refresh,
 			"expires": expires.UnixMilli(), "accountId": codexTestAccount,
 		},
 		"other": map[string]any{typeField: "api_key", "key": "keep-me"},
@@ -280,20 +288,22 @@ func TestCodexRefreshSharesOneRotation(t *testing.T) {
 
 func TestCodexRefreshFailures(t *testing.T) {
 	cases := []struct {
-		name   string
-		status int
-		body   string
-		want   error
+		name    string
+		status  int
+		body    string
+		expires time.Duration
+		want    error
 	}{
-		{"rejected grant", http.StatusBadRequest, `{"error":"invalid_grant"}`, ErrCodexCredentials},
-		{"throttled", http.StatusTooManyRequests, `{}`, ErrCodexUnavailable},
-		{"missing fields", http.StatusOK, `{accessTokenField:"short"}`, ErrCodexCredentials},
+		{"rejected grant", http.StatusBadRequest, `{"error":"invalid_grant"}`, time.Minute, ErrCodexCredentials},
+		{"throttled after expiry", http.StatusTooManyRequests, `{}`, -time.Minute, ErrCodexUnavailable},
+		{"missing fields", http.StatusOK, `{"access_token":"short"}`, time.Minute, ErrCodexCredentials},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "auth.json")
 			selection := piSelection
-			piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+			expires := time.Now().Add(tc.expires)
+			piStore(t, path, codexJWT(t, codexTestAccount, expires), expires)
 			before := readFile(t, path)
 			fakeCodexTokenService(t, func(*http.Request) (*http.Response, error) {
 				return &http.Response{
@@ -315,28 +325,61 @@ func TestCodexRefreshFailures(t *testing.T) {
 			}
 		})
 	}
-	t.Run("different account", func(t *testing.T) {
+	t.Run("different account is persisted", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "auth.json")
 		selection := piSelection
 		piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
-		before := readFile(t, path)
 		fakeCodexTokenService(t, tokenResponseBody(t, "other-account", time.Hour)) //nolint:bodyclose // The code under test closes the response.
 		source, err := NewCodexSource(path, selection)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = source.Access(t.Context()); !errors.Is(err, ErrCodexCredentials) {
-			t.Fatalf("error = %v", err)
+		grant, err := source.Access(t.Context())
+		if err != nil {
+			t.Fatal(err)
 		}
-		after := readFile(t, path)
-		if string(after) != string(before) {
-			t.Fatal("account mismatch changed the credential")
+		if grant.AccountID != "other-account" {
+			t.Fatalf("account = %q", grant.AccountID)
+		}
+		var entry struct {
+			Account string `json:"accountId"`
+		}
+		if err = json.Unmarshal(readDocument(t, path)[selection], &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.Account != "other-account" {
+			t.Fatalf("persisted account = %q", entry.Account)
 		}
 	})
-	t.Run("read only", func(t *testing.T) {
+	t.Run("read only uses token until expiry", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "auth.json")
 		selection := piSelection
-		piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+		access := codexJWT(t, codexTestAccount, time.Now().Add(time.Minute))
+		piStore(t, path, access, time.Now().Add(time.Minute))
+		if err := os.Chmod(path, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		fakeCodexTokenService(t, func(*http.Request) (*http.Response, error) {
+			t.Fatal("a read-only credential must not refresh")
+			return nil, errors.New("unexpected refresh")
+		})
+		source, err := NewCodexSource(path, selection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grant, err := source.Access(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if grant.Token != access {
+			t.Fatal("read-only credential was not served")
+		}
+	})
+	t.Run("read only after expiry", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.json")
+		selection := piSelection
+		expires := time.Now().Add(-time.Minute)
+		piStore(t, path, codexJWT(t, codexTestAccount, expires), expires)
 		if err := os.Chmod(path, 0o400); err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +392,7 @@ func TestCodexRefreshFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err = source.Access(t.Context()); !errors.Is(err, ErrCodexCredentials) {
-			t.Fatalf("read-only credential error = %v", err)
+			t.Fatalf("expired read-only error = %v", err)
 		}
 	})
 }
@@ -438,5 +481,330 @@ func TestPiStaleLockIsReplaced(t *testing.T) {
 	}
 	if _, statErr := os.Stat(lockPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatal("stale lock was not released")
+	}
+}
+
+func TestCodexRefreshWithoutRotation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+	body, err := json.Marshal(map[string]any{
+		accessTokenField: codexJWT(t, codexTestAccount, time.Now().Add(time.Hour)),
+		"expires_in":     int64(time.Hour / time.Second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeCodexTokenService(t, func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{contentTypeHeader: {jsonMediaType}},
+			Body:       io.NopCloser(strings.NewReader(string(body))),
+		}, nil
+	})
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.Access(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var entry struct {
+		Refresh string `json:"refresh"`
+	}
+	if err = json.Unmarshal(readDocument(t, path)[selection], &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Refresh != codexTestRefresh {
+		t.Fatalf("refresh = %q, want the previous token", entry.Refresh)
+	}
+}
+
+func TestCodexRefreshOutageFallsBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	selection := piSelection
+	access := codexJWT(t, codexTestAccount, time.Now().Add(time.Minute))
+	piStore(t, path, access, time.Now().Add(time.Minute))
+	var calls atomic.Int32
+	fakeCodexTokenService(t, func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{contentTypeHeader: {jsonMediaType}},
+			Body:       io.NopCloser(strings.NewReader(`{}`)),
+		}, nil
+	})
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		grant, accessErr := source.Access(t.Context())
+		if accessErr != nil {
+			t.Fatal(accessErr)
+		}
+		if grant.Token != access {
+			t.Fatal("the still-valid token was not served")
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("refresh calls = %d, want one within the cooldown", calls.Load())
+	}
+}
+
+func TestCodexRefreshReusesConcurrentRotation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+	peerAccess := codexJWT(t, codexTestAccount, time.Now().Add(time.Hour))
+	fakeCodexTokenService(t, func(*http.Request) (*http.Response, error) {
+		piStoreWith(t, path, peerAccess, "refresh-peer", time.Now().Add(time.Hour))
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{contentTypeHeader: {jsonMediaType}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`)),
+		}, nil
+	})
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := source.Access(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.Token != peerAccess {
+		t.Fatal("the concurrently rotated grant was not reused")
+	}
+}
+
+func TestCodexRefreshTransportClassification(t *testing.T) {
+	t.Run("lost reply after connect", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.json")
+		piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+		previousClient, previousURL := client, codexTokenEndpoint
+		client = &http.Client{Timeout: 3 * time.Second}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if hijacker, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hijacker.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		codexTokenEndpoint = server.URL
+		t.Cleanup(func() {
+			server.Close()
+			client, codexTokenEndpoint = previousClient, previousURL
+		})
+		source, err := NewCodexSource(path, piSelection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = source.Access(t.Context()); !errors.Is(err, ErrCodexCredentials) {
+			t.Fatalf("error = %v, want ErrCodexCredentials", err)
+		}
+	})
+	t.Run("refused before connect", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.json")
+		expires := time.Now().Add(-time.Minute)
+		piStore(t, path, codexJWT(t, codexTestAccount, expires), expires)
+		var listenConfig net.ListenConfig
+		listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := listener.Addr().String()
+		if err = listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		previousClient, previousURL := client, codexTokenEndpoint
+		client = &http.Client{Timeout: 2 * time.Second}
+		codexTokenEndpoint = "http://" + address + "/oauth"
+		t.Cleanup(func() { client, codexTokenEndpoint = previousClient, previousURL })
+		source, err := NewCodexSource(path, piSelection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = source.Access(t.Context()); !errors.Is(err, ErrCodexUnavailable) {
+			t.Fatalf("error = %v, want ErrCodexUnavailable", err)
+		}
+	})
+}
+
+func TestCodexLoginEnvelopeValidation(t *testing.T) {
+	base := func(t *testing.T) map[string]any {
+		return map[string]any{
+			"OPENAI_API_KEY": nil,
+			tokensField: map[string]any{
+				accessTokenField:  codexJWT(t, codexTestAccount, time.Now().Add(time.Hour)),
+				refreshTokenField: codexTestRefresh,
+				"account_id":      codexTestAccount,
+			},
+		}
+	}
+	cases := []struct {
+		name    string
+		mutate  func(map[string]any)
+		wantErr bool
+	}{
+		{"legacy envelope", func(map[string]any) {}, false},
+		{"legacy with api key", func(document map[string]any) { document["OPENAI_API_KEY"] = "sk-test" }, true},
+		{"public issuer", func(document map[string]any) {
+			document[tokensField].(map[string]any)["oauth_provenance"] = map[string]string{issuerField: issuer}
+		}, false},
+		{"public issuer trailing slash", func(document map[string]any) {
+			document[tokensField].(map[string]any)["oauth_provenance"] = map[string]string{issuerField: issuer + "/"}
+		}, false},
+		{"foreign issuer", func(document map[string]any) {
+			document[tokensField].(map[string]any)["oauth_provenance"] = map[string]string{issuerField: "https://auth.example.test"}
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.json")
+			document := base(t)
+			tc.mutate(document)
+			writeDocument(t, path, document)
+			source, err := NewCodexSource(path, "")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("unsupported login accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = source.Access(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCodexUnwritableDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		expires time.Duration
+		wantErr bool
+	}{
+		{"valid token is served", time.Minute, false},
+		{"expired token fails", -time.Minute, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := t.TempDir()
+			path := filepath.Join(directory, "auth.json")
+			expires := time.Now().Add(tc.expires)
+			piStore(t, path, codexJWT(t, codexTestAccount, expires), expires)
+			if err := os.Chmod(directory, 0o500); err != nil { // #nosec G302 -- a directory needs owner read and execute.
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(directory, 0o700) }) // #nosec G302 -- restore a directory.
+			fakeCodexTokenService(t, func(*http.Request) (*http.Response, error) {
+				t.Fatal("an unwritable store must not be refreshed")
+				return nil, errors.New("unexpected refresh")
+			})
+			source, err := NewCodexSource(path, piSelection)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = source.Access(t.Context())
+			if tc.wantErr {
+				if !errors.Is(err, ErrCodexUnavailable) {
+					t.Fatalf("error = %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCodexPersistRejectsNullDocument(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+	respond := tokenResponseBody(t, codexTestAccount, time.Hour) //nolint:bodyclose // The code under test closes the response.
+	fakeCodexTokenService(t, func(request *http.Request) (*http.Response, error) {
+		raw, err := os.ReadFile(path) // #nosec G304 -- a test fixture path.
+		if err != nil {
+			t.Fatal(err)
+		}
+		var document map[string]json.RawMessage
+		if err = json.Unmarshal(raw, &document); err != nil {
+			t.Fatal(err)
+		}
+		document[selection] = json.RawMessage("null")
+		encoded, err := json.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, encoded, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return respond(request)
+	})
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.Access(t.Context()); !errors.Is(err, ErrCodexCredentials) {
+		t.Fatalf("error = %v, want ErrCodexCredentials", err)
+	}
+}
+
+func TestPiStaleLockRemovalFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	lockPath := path + ".lock"
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lockPath, "held"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := lockPiCredential(t.Context(), path, 100*time.Millisecond); !errors.Is(err, ErrCodexUnavailable) {
+		t.Fatalf("error = %v, want ErrCodexUnavailable", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stale lock wait took %v", elapsed)
+	}
+}
+
+func TestPiLockReleaseKeepsReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stamp time.Time
+	}{
+		{"newer mtime", time.Now().Add(time.Minute)},
+		{"older mtime", time.Now().Add(-time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.json")
+			lockPath := path + ".lock"
+			release, err := lockPiCredential(t.Context(), path, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.RemoveAll(lockPath); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Mkdir(lockPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Chtimes(lockPath, tc.stamp, tc.stamp); err != nil {
+				t.Fatal(err)
+			}
+			release()
+			if _, statErr := os.Stat(lockPath); statErr != nil {
+				t.Fatal("replacement lock was removed")
+			}
+		})
 	}
 }

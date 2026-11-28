@@ -113,7 +113,7 @@ claude-proxy run --config "$config_root/codex-reuse.json" -- claude --model code
 
 `codex_home` points at a directory containing `auth.json`, so `~/.codex` and `~/.codex-work` are separate profiles. `credential_file` points at a Pi `auth.json`; `credential` selects its provider key, such as `openai-codex-work`. Paths may be absolute, relative to the profile, or start with `~/`. The credential file must be owned by you with mode `0600` or `0400`, and must not be a symlink. `--check` validates the selected credential without contacting OpenAI.
 
-A Codex access token lasts about ten days. When less than five minutes remain, the proxy takes the same lock as Codex or Pi, re-reads the file, refreshes with the Codex OAuth client, and writes the new access and refresh tokens back before returning. A concurrent refresh by the owning tool is reused, not repeated. Set the file to `0600` to allow renewal; a `0400` file is used until expiry and then rejected.
+A Codex access token lasts about ten days. When less than five minutes remain, the proxy takes the same write lock as Codex or Pi, re-reads the file, refreshes with the Codex OAuth client, and writes the new access and refresh tokens back before returning. A rotation the owning tool already persisted is reused on re-read. Set the file to `0600` to allow renewal; a `0400` file is used until expiry and then rejected.
 
 ```mermaid
 sequenceDiagram

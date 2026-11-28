@@ -26,7 +26,7 @@ See [verification](verification.md) for evidence and open acceptance gates.
 The relay owns exact routing and admission. The ChatGPT adapter uses a pinned translator SDK.
 `run` discovers or starts a private managed broker and registers the client process before exec. `connect` attaches to an already started foreground server. Matching foreground servers are also discoverable by `run`; a repeated manual start reports an existing server without changing its mode.
 The managed generation snapshots only the selected configuration and referenced credentials. The attach-only `connect` reader still opens only that configuration and its local token.
-Claude Code owns the native Anthropic login. A ChatGPT plan route is authorized explicitly by `codex-login`, or it reuses an existing Codex CLI or Pi credential. Both refresh under the credential owner's lock, shared by broker generations.
+Claude Code owns the native Anthropic login. A ChatGPT plan route is authorized explicitly by `codex-login`, or it reuses an existing Codex CLI or Pi credential. Both renew with the credential owner's write lock, shared by broker generations; a rotation the owner persisted first is reused.
 It does not execute tools or add missing provider capabilities.
 
 ## Request flow
@@ -58,7 +58,7 @@ Both modes translate Anthropic Messages to OpenAI Responses with the same embedd
 | `chatgpt_plan` | SIWC registration created by `codex-login` | `https://api.openai.com/v1/responses`             | Personal grants that consent to the dynamic agent |
 | `codex_oauth`  | Existing Codex CLI or Pi `auth.json`       | `https://chatgpt.com/backend-api/codex/responses` | Personal and work grants; the Codex client        |
 
-`codex_oauth` adds `Chatgpt-Account-Id`, `Originator` and `OpenAI-Beta` headers. Its credential file is read for every request; an expiring token is refreshed under the owning tool's lock and written back before use. A read-only file is never rewritten.
+`codex_oauth` adds `Chatgpt-Account-Id`, `Originator` and `OpenAI-Beta` headers. Its credential file is read for every request; an expiring token is refreshed under the owning tool's write lock and written back before use. The lock serializes writes, not the owner's own network exchange. A read-only file is served until expiry and never rewritten.
 
 ## Components
 

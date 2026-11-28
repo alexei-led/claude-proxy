@@ -141,7 +141,7 @@ Each entry requires `upstream`, which names one configured upstream.
 An optional `display_name` changes only the catalog label.
 If that label is absent or empty, the catalog uses the ID.
 
-For `chatgpt_plan`, optional `upstream_model` selects the OpenAI model sent to the provider. It defaults to the client-facing ID. Several explicit IDs may select the same GPT model on different accounts. The broker lists the configured IDs and echoes an alias in both streaming and JSON replies.
+For `chatgpt_plan` and `codex_oauth`, optional `upstream_model` selects the OpenAI model sent to the provider. It defaults to the client-facing ID. Several explicit IDs may select the same GPT model on different accounts. The broker lists the configured IDs and echoes an alias in both streaming and JSON replies.
 Duplicate IDs are invalid, even if the upstreams differ.
 Native Messages routes forward the exact ID and reject `upstream_model`.
 Prices, capabilities, efforts and routing rules do not belong in this file.
@@ -196,7 +196,8 @@ Safe end-to-end headers and trailers remain intact.
 
 Relative paths resolve against the configuration directory.
 Absolute paths are allowed.
-Paths do not expand `~` or environment variables.
+Paths do not expand environment variables.
+Only `auth.credential_file` and `auth.codex_home` expand a leading `~` or `~/`.
 
 | File                        | Requirements                                                                 |
 | --------------------------- | ---------------------------------------------------------------------------- |

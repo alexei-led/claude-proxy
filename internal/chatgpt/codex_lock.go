@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -15,7 +16,9 @@ const (
 	codexLockWait = 10 * time.Second
 	codexLockPoll = 20 * time.Millisecond
 	piLockStale   = 30 * time.Second
-	piLockRenew   = 10 * time.Second
+	// proper-lockfile renews at half its stale threshold, which Pi leaves at
+	// the 10s default; renewing at the threshold itself invites a false stale.
+	piLockRenew = 5 * time.Second
 )
 
 func lockCredential(ctx context.Context, path string, format codexFormat) (func(), error) {
@@ -44,8 +47,9 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 				return nil, ErrCodexUnavailable
 			}
 			if time.Since(info.ModTime()) > piLockStale {
-				_ = os.Remove(lockPath)
-				continue
+				if removeErr := os.Remove(lockPath); removeErr == nil {
+					continue
+				}
 			}
 		}
 		if time.Now().After(deadline) {
@@ -59,6 +63,17 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 	}
 	stamp := time.Now()
 	_ = os.Chtimes(lockPath, stamp, stamp)
+	held, err := os.Stat(lockPath)
+	if err != nil {
+		_ = os.Remove(lockPath)
+		return nil, ErrCodexUnavailable
+	}
+	stat, ok := held.Sys().(*syscall.Stat_t)
+	if !ok {
+		_ = os.Remove(lockPath)
+		return nil, ErrCodexUnavailable
+	}
+	ino := stat.Ino
 	var mu sync.Mutex
 	last := stamp
 	stop := make(chan struct{})
@@ -72,6 +87,11 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 			case <-stop:
 				return
 			case now := <-ticker.C:
+				info, statErr := os.Stat(lockPath)
+				if statErr != nil || !sameInode(info, ino) {
+					// Pi reclaimed the lock; stop touching its directory.
+					return
+				}
 				if err := os.Chtimes(lockPath, now, now); err == nil {
 					mu.Lock()
 					last = now
@@ -87,7 +107,7 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 		held := last
 		mu.Unlock()
 		info, err := os.Stat(lockPath)
-		if err != nil {
+		if err != nil || !sameInode(info, ino) {
 			return
 		}
 		if !info.ModTime().After(held) {
@@ -95,6 +115,12 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 		}
 	}
 	return release, nil
+}
+
+// sameInode reports whether info still names the lock directory we acquired.
+func sameInode(info os.FileInfo, ino uint64) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Ino == ino
 }
 
 // lockCodexCredential matches the Codex CLI OAuth refresh lock on auth.json.lock.
