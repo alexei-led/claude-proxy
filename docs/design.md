@@ -10,23 +10,23 @@ See [verification](verification.md) for evidence and open acceptance gates.
 
 ## Design constraints
 
-| ID  | Constraint                                                                          |
-| --- | ----------------------------------------------------------------------------------- |
-| D1  | One Go binary with an embedded translator for explicit chatgpt_plan routes                                 |
-| D2  | Native passthrough by default; translation only on explicit ChatGPT plan routes                        |
-| D3  | Independent personal/work processes, listeners and credentials                      |
-| D4  | Explicit destinations only, with no shared credential pool or account switching     |
-| D5  | Model metadata, classifier calls and routing policy stay in model-router            |
-| D6  | Exact native model IDs, with no proxy aliases or model rewriting                    |
-| D7  | No provider fallback; optional retry only of 503/529 answers and failed dials       |
-| D8  | Loopback listener and a separate local access token                                 |
-| D9  | Explicit launcher-managed startup or manual operation; no login service or hot reload                    |
-| D10 | Process-local client configuration, with existing login and profile files unchanged |
+| ID  | Constraint                                                                                                      |
+| --- | --------------------------------------------------------------------------------------------------------------- |
+| D1  | One Go binary with an embedded translator for explicit ChatGPT plan routes (`chatgpt_plan`, `codex_oauth`)      |
+| D2  | Native passthrough by default; translation only on explicit ChatGPT plan routes                                 |
+| D3  | Independent personal/work processes, listeners and credentials                                                  |
+| D4  | Explicit destinations only, with no shared credential pool or account switching                                 |
+| D5  | Model metadata, classifier calls and routing policy stay in model-router                                        |
+| D6  | Exact native model IDs, with no proxy aliases or model rewriting                                                |
+| D7  | No provider fallback; optional retry only of 503/529 answers and failed dials                                   |
+| D8  | Loopback listener and a separate local access token                                                             |
+| D9  | Explicit launcher-managed startup or manual operation; no login service or hot reload                           |
+| D10 | Process-local client configuration; a reused Codex/Pi grant is written only by a refresh under the owner's lock |
 
 The relay owns exact routing and admission. The ChatGPT adapter uses a pinned translator SDK.
 `run` discovers or starts a private managed broker and registers the client process before exec. `connect` attaches to an already started foreground server. Matching foreground servers are also discoverable by `run`; a repeated manual start reports an existing server without changing its mode.
 The managed generation snapshots only the selected configuration and referenced credentials. The attach-only `connect` reader still opens only that configuration and its local token.
-Claude Code owns the native Anthropic login. The separate ChatGPT registration is authorized explicitly and refreshed under a per-account lock shared by broker generations.
+Claude Code owns the native Anthropic login. A ChatGPT plan route is authorized explicitly by `codex-login`, or it reuses an existing Codex CLI or Pi credential. Both refresh under the credential owner's lock, shared by broker generations.
 It does not execute tools or add missing provider capabilities.
 
 ## Request flow
@@ -49,21 +49,32 @@ The local key never reaches the upstream.
 The [authentication reference](configuration.md#authentication) defines credential filtering.
 Cancellation and broken-stream behavior are defined by boundary C3.
 
+### ChatGPT plan routes
+
+Both modes translate Anthropic Messages to OpenAI Responses with the same embedded translator; credentials, endpoint and headers differ.
+
+| Mode           | Credential                                 | Endpoint                                          | Fit                                               |
+| -------------- | ------------------------------------------ | ------------------------------------------------- | ------------------------------------------------- |
+| `chatgpt_plan` | SIWC registration created by `codex-login` | `https://api.openai.com/v1/responses`             | Personal grants that consent to the dynamic agent |
+| `codex_oauth`  | Existing Codex CLI or Pi `auth.json`       | `https://chatgpt.com/backend-api/codex/responses` | Personal and work grants; the Codex client        |
+
+`codex_oauth` adds `Chatgpt-Account-Id`, `Originator` and `OpenAI-Beta` headers. Its credential file is read for every request; an expiring token is refreshed under the owning tool's lock and written back before use. A read-only file is never rewritten.
+
 ## Components
 
-| Component                                 | Responsibility                                                    |
-| ----------------------------------------- | ----------------------------------------------------------------- |
-| `cmd/claude-proxy`                        | Flags, process signals and exit status                            |
-| `internal/relay/config.go` and `files.go` | Strict configuration, private-file access and immutable snapshots |
-| `internal/relay/auth.go`                  | Local token comparison and outbound credentials                   |
-| `internal/relay/server.go`                | HTTP boundary, request limits and exact model lookup              |
-| `internal/relay/catalog.go`               | Complete local model catalog                                      |
-| `internal/relay/forward.go`               | ReverseProxy, shared transport and response filtering             |
-| `internal/chatgpt` | Loopback sign-in, verified identity, account storage and refresh |
-| `internal/relay/plan.go` | Translate a single request and stream with request-local state |
-| `internal/relay/process.go`               | Listener, request ownership and bounded shutdown                  |
-| `internal/relay/log.go` and `usage.go`    | Request outcomes, access records and passive usage reading        |
-| `internal/relay/stats.go`                 | In-process traffic counts, status stats and periodic summaries    |
+| Component                                 | Responsibility                                                                     |
+| ----------------------------------------- | ---------------------------------------------------------------------------------- |
+| `cmd/claude-proxy`                        | Flags, process signals and exit status                                             |
+| `internal/relay/config.go` and `files.go` | Strict configuration, private-file access and immutable snapshots                  |
+| `internal/relay/auth.go`                  | Local token comparison and outbound credentials                                    |
+| `internal/relay/server.go`                | HTTP boundary, request limits and exact model lookup                               |
+| `internal/relay/catalog.go`               | Complete local model catalog                                                       |
+| `internal/relay/forward.go`               | ReverseProxy, shared transport and response filtering                              |
+| `internal/chatgpt`                        | Loopback sign-in, identity, account storage, refresh and Codex/Pi credential reuse |
+| `internal/relay/plan.go`                  | Translate `chatgpt_plan` and `codex_oauth` requests and streams                    |
+| `internal/relay/process.go`               | Listener, request ownership and bounded shutdown                                   |
+| `internal/relay/log.go` and `usage.go`    | Request outcomes, access records and passive usage reading                         |
+| `internal/relay/stats.go`                 | In-process traffic counts, status stats and periodic summaries                     |
 
 One cohesive relay package owns the transport.
 There is no plugin interface or general routing framework.

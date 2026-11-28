@@ -1,4 +1,5 @@
-// Package chatgpt manages a single explicitly selected ChatGPT plan registration.
+// Package chatgpt manages ChatGPT plan credentials from its own registration
+// or from a reused Codex CLI or Pi credential store.
 package chatgpt
 
 import (
@@ -66,7 +67,7 @@ func exchange(ctx context.Context, form url.Values) (tokenResponse, error) {
 	if err != nil {
 		return tokenResponse{}, ErrLogin
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set(contentTypeHeader, "application/x-www-form-urlencoded")
 	req.GetBody = nil // An OAuth code or rotating grant is single-use.
 	// A failed dial or TLS handshake cannot have spent a rotating grant.
 	var connected atomic.Bool
@@ -158,7 +159,7 @@ func Access(ctx context.Context, dir string) (Grant, error) {
 		if err := save(f, s); err != nil {
 			return err
 		}
-		t, err := exchange(context.WithoutCancel(ctx), url.Values{"grant_type": {"refresh_token"}, clientIDField: {s.Client}, "refresh_token": {refresh}})
+		t, err := exchange(context.WithoutCancel(ctx), url.Values{grantTypeField: {"refresh_token"}, clientIDField: {s.Client}, refreshTokenField: {refresh}})
 		if errors.Is(err, ErrUnavailable) {
 			// Got an explicit throttle/outage or failed before obtaining a connection.
 			s.Refresh = refresh

@@ -59,13 +59,32 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 		localError(w, http.StatusBadRequest)
 		return
 	}
-	access, err := chatgpt.Access(r.Context(), route.upstream.accountDir)
+	var (
+		access chatgpt.Grant
+		codex  *chatgpt.CodexGrant
+		target = planEndpoint
+		err    error
+	)
+	switch route.upstream.mode {
+	case planMode:
+		access, err = chatgpt.Access(r.Context(), route.upstream.accountDir)
+	case codexMode:
+		var grant chatgpt.CodexGrant
+		grant, err = route.upstream.codex.Access(r.Context())
+		codex = &grant
+		access = chatgpt.Grant{Token: grant.Token, HistoryScope: grant.HistoryScope}
+		target = codexEndpoint
+	}
 	if err != nil {
 		status := upstreamFailureStatus(r.Context(), err)
-		if status == http.StatusServiceUnavailable {
+		switch {
+		case errors.Is(err, chatgpt.ErrCodexCredentials):
+			w.category, _ = errorDetails(status)
+			planErrorText(w, status, "Codex credential expired or invalid: run pi or codex once to refresh.")
+		case status == http.StatusServiceUnavailable:
 			w.category = apiError
 			planError(w, status)
-		} else {
+		default:
 			localError(w, status)
 		}
 		return
@@ -77,7 +96,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 		localError(w, http.StatusBadRequest)
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, planEndpoint, io.NopCloser(bytes.NewReader(converted)))
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, io.NopCloser(bytes.NewReader(converted)))
 	if err != nil {
 		localError(w, http.StatusBadGateway)
 		return
@@ -86,6 +105,12 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+access.Token)
+	if codex != nil {
+		req.Header.Set("Chatgpt-Account-Id", codex.AccountID)
+		req.Header.Set("Originator", "claude-proxy")
+		req.Header.Set("Openai-Beta", "responses=experimental")
+		req.Header.Set("User-Agent", "claude-proxy")
+	}
 	if id != route.upstreamModel {
 		w.planAlias = id
 	}
@@ -112,11 +137,15 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 		planError(w, status)
 		return
 	}
-	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || media != "text/event-stream" {
-		planError(w, http.StatusBadGateway)
-		return
+	contentType := resp.Header.Get("Content-Type")
+	if route.upstream.mode != codexMode || contentType != "" {
+		media, _, mediaErr := mime.ParseMediaType(contentType)
+		if mediaErr != nil || media != "text/event-stream" {
+			planError(w, http.StatusBadGateway)
+			return
+		}
 	}
+	// The ChatGPT Codex backend streams SSE without a Content-Type header.
 	if err = writePlanEvents(r.Context(), w, resp.Body, id, body, converted, args.Stream, prefix); err != nil {
 		if w.status == 0 {
 			planError(w, upstreamFailureStatus(r.Context(), err))
@@ -133,9 +162,9 @@ func upstreamFailureStatus(ctx context.Context, err error) int {
 		return statusClientClosed
 	case errors.As(err, &networkErr) && networkErr.Timeout():
 		return http.StatusGatewayTimeout
-	case errors.Is(err, chatgpt.ErrUnavailable):
+	case errors.Is(err, chatgpt.ErrUnavailable), errors.Is(err, chatgpt.ErrCodexUnavailable):
 		return http.StatusServiceUnavailable
-	case errors.Is(err, chatgpt.ErrLogin):
+	case errors.Is(err, chatgpt.ErrLogin), errors.Is(err, chatgpt.ErrCodexCredentials):
 		return http.StatusUnauthorized
 	default:
 		return http.StatusBadGateway
@@ -143,23 +172,33 @@ func upstreamFailureStatus(ctx context.Context, err error) int {
 }
 
 func planErrorBody(status int) []byte {
+	return planErrorBodyText(status, "")
+}
+
+func planErrorBodyText(status int, message string) []byte {
 	kind, _ := errorDetails(status)
 	if status >= 500 && status != http.StatusGatewayTimeout {
 		kind = apiError
 	}
-	message := "ChatGPT plan request failed."
-	if status == http.StatusServiceUnavailable {
-		message = "ChatGPT plan service is temporarily unavailable."
+	if message == "" {
+		message = "ChatGPT plan request failed."
+		if status == http.StatusServiceUnavailable {
+			message = "ChatGPT plan service is temporarily unavailable."
+		}
 	}
 	out, _ := json.Marshal(map[string]any{"type": eventError, eventError: map[string]string{"type": kind, "message": message}})
 	return out
 }
 
 func planError(w *responseSummary, status int) {
+	planErrorText(w, status, "")
+}
+
+func planErrorText(w *responseSummary, status int, message string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(planErrorBody(status))
+	_, _ = w.Write(planErrorBodyText(status, message))
 }
 
 type planToolCall struct {
@@ -337,7 +376,7 @@ func writePlanFailure(w *responseSummary, event []byte) error {
 	status := http.StatusBadGateway
 	for _, code := range []string{failure.Code, failure.Error.Code, failure.Response.Error.Code} {
 		switch code {
-		case "rate_limit_exceeded", "subscription_sharing_usage_limit_exceeded":
+		case "rate_limit_exceeded", "subscription_sharing_usage_limit_exceeded", "usage_limit_reached":
 			status = http.StatusTooManyRequests
 		case "invalid_prompt", "invalid_request_error":
 			status = http.StatusBadRequest

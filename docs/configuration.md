@@ -45,15 +45,15 @@ The parser rejects invalid UTF-8, duplicate keys and unknown fields.
 Field names are case-sensitive.
 The parser rejects null values, extra JSON values and unsupported versions.
 
-| Field               | Required | Meaning                                                  |
-| ------------------- | -------- | -------------------------------------------------------- |
-| `version`           | Yes      | Integer `1`                                              |
-| `profile`           | Yes      | `personal` or `work`                                     |
-| `listen`            | Yes      | Literal `127.0.0.1` and an explicit port from 1 to 65535 |
-| `access_token_file` | Yes      | File that contains this profile's local access token     |
-| `router_provider` | No       | Router profile name the child selects; `model-proxy` by default |
-| `upstreams`         | Yes      | Nonempty object of named upstreams                       |
-| `models`            | Yes      | Nonempty object of exact native model IDs                |
+| Field               | Required | Meaning                                                         |
+| ------------------- | -------- | --------------------------------------------------------------- |
+| `version`           | Yes      | Integer `1`                                                     |
+| `profile`           | Yes      | `personal` or `work`                                            |
+| `listen`            | Yes      | Literal `127.0.0.1` and an explicit port from 1 to 65535        |
+| `access_token_file` | Yes      | File that contains this profile's local access token            |
+| `router_provider`   | No       | Router profile name the child selects; `model-proxy` by default |
+| `upstreams`         | Yes      | Nonempty object of named upstreams                              |
+| `models`            | Yes      | Nonempty object of exact native model IDs                       |
 | `runtime`           | No       | Idle timeout, forwarding concurrency, header wait and log level |
 
 ### Router profile selection
@@ -114,14 +114,17 @@ No environment interpolation, inline secrets or shell commands are supported.
 An upstream label contains at most 64 ASCII letters, digits, hyphens or underscores.
 The label is not a model prefix.
 
-| Field              | Required             | Meaning                                             |
-| ------------------ | -------------------- | --------------------------------------------------- |
-| `messages_url`     | Yes                  | Complete upstream URL; fixed public Responses URL for ChatGPT plans |
-| `count_tokens_url` | No                   | Complete URL for native token-count requests        |
-| `auth.mode`        | Yes                  | One of the modes in the authentication table                  |
-| `auth.key_file`    | For server-key modes | File that contains the selected provider's key      |
-| `auth.account_dir` | For `chatgpt_plan` | Private registration directory, relative to configuration or absolute |
-| `retry`            | No                   | `{"max_attempts": N}`, see below                    |
+| Field                  | Required             | Meaning                                                                             |
+| ---------------------- | -------------------- | ----------------------------------------------------------------------------------- |
+| `messages_url`         | Yes                  | Complete upstream URL; fixed public Responses URL for ChatGPT plans                 |
+| `count_tokens_url`     | No                   | Complete URL for native token-count requests                                        |
+| `auth.mode`            | Yes                  | One of the modes in the authentication table                                        |
+| `auth.key_file`        | For server-key modes | File that contains the selected provider's key                                      |
+| `auth.account_dir`     | For `chatgpt_plan`   | Private registration directory, relative to configuration or absolute               |
+| `auth.credential_file` | For `codex_oauth`    | Codex or Pi `auth.json`; absolute, relative to configuration, or starting with `~/` |
+| `auth.credential`      | With a Pi file       | Provider key in the Pi `auth.json`, such as `openai-codex-work`                     |
+| `auth.codex_home`      | For `codex_oauth`    | Codex home directory containing `auth.json`                                         |
+| `retry`                | No                   | `{"max_attempts": N}`, see below                                                    |
 
 `retry.max_attempts` is the total number of tries per request, from 1 to 5. Omit `retry`, or use 1, for no retry. The relay re-sends only after an upstream 503 or 529 answer, or a failed connection dial, and waits 0.25 to 4 seconds between tries with jitter. It honors a `Retry-After`, in seconds or as an HTTP date, of up to 4 seconds and passes a longer one to the client. It never retries a timeout or a reset after the request was sent. The request log shows `retried ×N` and the cause of each retry, such as `(529,529)`. Each try gets its own `response_header_timeout`.
 
@@ -149,14 +152,17 @@ Every request needs one `X-Claude-Proxy-Key` header with the selected local toke
 The proxy compares token hashes in constant time.
 It removes this header before the upstream request.
 
-| Mode                | Key file | Outbound credential                                  |
-| ------------------- | -------- | ---------------------------------------------------- |
-| `oauth_passthrough` | None     | The client's single OAuth Bearer Authorization value |
-| `bearer`            | Required | `Authorization: Bearer` with the server-held key     |
-| `x_api_key`         | Required | `X-Api-Key` with the server-held key                 |
-| `none`              | None     | No credential                                        |
-| `valar_sso`         | Optional CLI config path | Current Valar CLI SSO session as a Bearer token |
-| `chatgpt_plan`      | None     | Access token obtained from the selected plan registration |
+| Mode                | Key file                 | Outbound credential                                             |
+| ------------------- | ------------------------ | --------------------------------------------------------------- |
+| `oauth_passthrough` | None                     | The client's single OAuth Bearer Authorization value            |
+| `bearer`            | Required                 | `Authorization: Bearer` with the server-held key                |
+| `x_api_key`         | Required                 | `X-Api-Key` with the server-held key                            |
+| `none`              | None                     | No credential                                                   |
+| `valar_sso`         | Optional CLI config path | Current Valar CLI SSO session as a Bearer token                 |
+| `chatgpt_plan`      | None                     | Access token obtained from the selected plan registration       |
+| `codex_oauth`       | None                     | Access token reused from an existing Codex CLI or Pi credential |
+
+`codex_oauth` requires `https://chatgpt.com/backend-api/codex/responses` and exactly one of `credential_file` or `codex_home`. `codex_home` names a directory containing `auth.json`; use it for separate homes such as `~/.codex` and `~/.codex-work`. `credential_file` names an `auth.json` directly; add `credential` to select a Pi provider key such as `openai-codex-work`. Add as many upstreams as you have credentials. The file must be owner-controlled, mode `0600` or `0400`, and not a symlink. When the access token is close to expiry, the proxy refreshes under the same file lock as Codex or Pi and writes the rotated tokens back. A read-only file is not renewed.
 
 `oauth_passthrough` routes retain the client protocol, app and organization context.
 They remove conflicting API keys, cookies and proxy credentials.
@@ -256,17 +262,17 @@ Those responses use the standard server format, including 431 for excessive head
 
 Most limits are implementation constants. Forwarding concurrency is configurable through `runtime.max_inflight`, and the upstream response-header wait through `runtime.response_header_timeout`.
 
-| Resource                      | Limit                                          |
-| ----------------------------- | ---------------------------------------------- |
-| Request body                  | 32 MiB                                         |
+| Resource                      | Limit                                                                |
+| ----------------------------- | -------------------------------------------------------------------- |
+| Request body                  | 32 MiB                                                               |
 | Concurrent forwarded POSTs    | Default 8; configurable 1–64, immediate rejection of excess requests |
-| Inbound headers               | 64 KiB configured server limit                 |
-| Upstream response-header size | 64 KiB                                         |
-| Header read                   | 5 seconds                                      |
-| Body read                     | 30 seconds                                     |
-| Dial / TLS handshake          | 10 seconds each                                |
-| Upstream response-header wait | Default 180 seconds; configurable 1s–10m, per try |
-| Graceful shutdown             | 30 seconds, then active connections close      |
+| Inbound headers               | 64 KiB configured server limit                                       |
+| Upstream response-header size | 64 KiB                                                               |
+| Header read                   | 5 seconds                                                            |
+| Body read                     | 30 seconds                                                           |
+| Dial / TLS handshake          | 10 seconds each                                                      |
+| Upstream response-header wait | Default 180 seconds; configurable 1s–10m, per try                    |
+| Graceful shutdown             | 30 seconds, then active connections close                            |
 
 There is no whole-generation or stream-idle timeout.
 A stalled authenticated stream can hold a slot until cancellation or shutdown.
@@ -277,12 +283,12 @@ A disconnected client cancels its upstream request.
 
 Logs record lifecycle events, one record per request that deserves attention, and a periodic traffic summary. The level of a request record depends on how the request ended:
 
-| Level   | Records                                                                                |
-| ------- | -------------------------------------------------------------------------------------- |
-| `warn`  | Any failure: local rejection, capacity 429, provider error, timeout, broken stream     |
+| Level   | Records                                                                               |
+| ------- | ------------------------------------------------------------------------------------- |
+| `warn`  | Any failure: local rejection, capacity 429, provider error, timeout, broken stream    |
 | `info`  | Lifecycle, 5-minute summaries, requests that succeeded after a retry, client hang-ups |
-| `debug` | Each successful generation                                                             |
-| `trace` | Successful catalog and token-count requests                                            |
+| `debug` | Each successful generation                                                            |
+| `trace` | Successful catalog and token-count requests                                           |
 
 A setting shows its level and everything above it. The defaults are `debug` in a foreground terminal and `info` in a managed broker; `runtime.log_level` overrides both.
 
@@ -290,20 +296,20 @@ A setting shows its level and everything above it. The defaults are `debug` in a
 
 Every record has the profile, method, path kind (`messages`, `count_tokens`, `models` or `unknown`), status, outcome, elapsed time and byte counts. Other fields appear only when they apply:
 
-| Field                                                                       | Meaning                                                                                    |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `outcome`                                                                   | `ok`, `rejected`, `busy`, `upstream_error`, `upstream_unreachable`, `timeout`, `upstream_broken` or `client_closed` |
+| Field                                                                      | Meaning                                                                                                             |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `outcome`                                                                  | `ok`, `rejected`, `busy`, `upstream_error`, `upstream_unreachable`, `timeout`, `upstream_broken` or `client_closed` |
 | `model`, `upstream`                                                        | Requested model and configured upstream of a recognized route                                                       |
 | `forwarded_model`                                                          | Safe, untruncated native model ID handed to the upstream proxy, when representable                                  |
 | `body_reported_model`                                                      | Model reported in a Messages JSON body or SSE `message_start.message.model`                                         |
 | `header_reported_model`                                                    | Model reported by the final upstream `x-valar-served-model` header                                                  |
-| `category`                                                                  | Error type of a response the relay generated itself                                        |
-| `ttfb`                                                                      | Time until the provider's response headers reached the client, retries included           |
-| `retries`, `retry_reasons`                                                  | Retry count and the cause of each: an upstream status or `dial`                            |
-| `upstream_request_id`                                                       | The provider's `request-id` or `x-request-id`; quote it to provider support                |
-| `error_type`                                                                | Provider error type from an error body or a streamed `error` event                         |
-| `stop_reason`                                                               | Why the generation ended, such as `end_turn` or `max_tokens`                               |
-| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | Usage the provider reported for a Messages response                                       |
+| `category`                                                                 | Error type of a response the relay generated itself                                                                 |
+| `ttfb`                                                                     | Time until the provider's response headers reached the client, retries included                                     |
+| `retries`, `retry_reasons`                                                 | Retry count and the cause of each: an upstream status or `dial`                                                     |
+| `upstream_request_id`                                                      | The provider's `request-id` or `x-request-id`; quote it to provider support                                         |
+| `error_type`                                                               | Provider error type from an error body or a streamed `error` event                                                  |
+| `stop_reason`                                                              | Why the generation ended, such as `end_turn` or `max_tokens`                                                        |
+| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | Usage the provider reported for a Messages response                                                                 |
 
 `upstream_broken` means the provider cut a response after it began, for example a stream that stopped mid-generation. Its status stays 200 because the headers were already sent; before this outcome existed, such a stream looked like a success. A stream with an `error` event is `upstream_error`, also with status 200.
 
@@ -353,8 +359,8 @@ In a mixed Claude Code profile replace the `valar` upstream with this entry, kee
 {
   "valar": {
     "messages_url": "https://api.valarhq.ai/v1/messages",
-    "auth": {"mode": "valar_sso"},
-    "retry": {"max_attempts": 3}
+    "auth": { "mode": "valar_sso" },
+    "retry": { "max_attempts": 3 }
   }
 }
 ```

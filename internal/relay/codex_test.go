@@ -1,0 +1,189 @@
+package relay
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	codexTestAccount  = "codex-account"
+	testTLSServerName = "example.com"
+)
+
+func codexToken(t *testing.T, expires time.Time) string {
+	t.Helper()
+	claims, err := json.Marshal(map[string]any{
+		"exp":                         expires.Unix(),
+		"https://api.openai.com/auth": map[string]string{"chatgpt_account_id": codexTestAccount},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString(claims) + ".signature"
+}
+
+func codexCLIStore(t *testing.T, access string) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"auth_mode": "chatgpt",
+		"tokens": map[string]any{
+			"access_token": access, "refresh_token": "refresh",
+			"account_id": codexTestAccount,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func codexConfig(t *testing.T, auth string) string {
+	t.Helper()
+	return codexConfigAt(t, codexEndpoint, auth)
+}
+
+func codexConfigAt(t *testing.T, endpoint, auth string) string {
+	t.Helper()
+	return configFixture(t, func(s string) string {
+		return strings.NewReplacer(
+			`"upstreams":{`, `"upstreams":{"codex":{"messages_url":"`+endpoint+`","auth":`+auth+`},`,
+			`"models":{`, `"models":{"gpt":{"upstream":"codex","upstream_model":"exact-model"},`,
+		).Replace(s)
+	})
+}
+
+func TestCodexConfig(t *testing.T) {
+	file := writeFixture(t, "auth.json", codexCLIStore(t, codexToken(t, time.Now().Add(time.Hour))), 0o600)
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(codexCLIStore(t, codexToken(t, time.Now().Add(time.Hour)))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	piFile := writeFixture(t, "pi.json", `{"openai-codex-work":{"type":"oauth","access":"`+codexToken(t, time.Now().Add(time.Hour))+`","refresh":"refresh","expires":`+strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)+`,"accountId":"`+codexTestAccount+`"}}`, 0o600)
+	valid := []struct {
+		name string
+		auth string
+	}{
+		{"credential file", `{"mode":"codex_oauth","credential_file":"` + file + `"}`},
+		{"codex home", `{"mode":"codex_oauth","codex_home":"` + home + `"}`},
+		{"pi credential", `{"mode":"codex_oauth","credential_file":"` + piFile + `","credential":"openai-codex-work"}`},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LoadConfig(codexConfig(t, tc.auth)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	invalid := []struct {
+		name string
+		auth string
+	}{
+		{"wrong endpoint", `{"mode":"codex_oauth","credential_file":"` + file + `"}`},
+		{"no source", `{"mode":"codex_oauth"}`},
+		{"two sources", `{"mode":"codex_oauth","credential_file":"` + file + `","codex_home":"` + home + `"}`},
+		{"selection with home", `{"mode":"codex_oauth","codex_home":"` + home + `","credential":"openai-codex-work"}`},
+		{"key file", `{"mode":"codex_oauth","credential_file":"` + file + `","key_file":"` + file + `"}`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := codexEndpoint
+			if tc.name == "wrong endpoint" {
+				endpoint = planEndpoint
+			}
+			if _, err := LoadConfig(codexConfigAt(t, endpoint, tc.auth)); err == nil {
+				t.Fatal("invalid codex route accepted")
+			}
+		})
+	}
+	t.Run("native route rejects codex fields", func(t *testing.T) {
+		path := configFixture(t, func(s string) string {
+			return strings.Replace(s, oauthFragment, `"mode":"none","credential_file":"`+file+`"`, 1)
+		})
+		if _, err := LoadConfig(path); err == nil {
+			t.Fatal("codex credential accepted on a native route")
+		}
+	})
+}
+
+func TestCodexRoute(t *testing.T) {
+	previous := codexEndpoint
+	codexEndpoint = "https://codex.test/backend-api/codex/responses"
+	t.Cleanup(func() { codexEndpoint = previous })
+	access := codexToken(t, time.Now().Add(time.Hour))
+	file := writeFixture(t, "auth.json", codexCLIStore(t, access), 0o600)
+	config, err := LoadConfig(codexConfig(t, `{"mode":"codex_oauth","credential_file":"`+file+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newTestRelay(t, config)
+	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/backend-api/codex/responses" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer "+access || r.Header.Get("Chatgpt-Account-Id") != codexTestAccount || r.Header.Get("Originator") != "claude-proxy" {
+			t.Errorf("unexpected headers: %v", r.Header)
+		}
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Error(readErr)
+		}
+		for _, want := range []string{`"store":false`, `"stream":true`, `"model":"exact-model"`} {
+			if !strings.Contains(string(body), want) {
+				t.Errorf("missing %s in %s", want, body)
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+`{"type":"response.created","response":{"id":"resp_test","model":"exact-model"}}`+"\n\n")
+		_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","response":{"id":"resp_test","model":"exact-model","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n")
+	}))
+	t.Cleanup(fake.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(fake.Certificate())
+	server.transport.TLSClientConfig.RootCAs = pool
+	server.transport.TLSClientConfig.ServerName = testTLSServerName
+	server.transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, fake.Listener.Addr().String())
+	}
+	t.Cleanup(server.transport.CloseIdleConnections)
+
+	body := strings.Replace(planBody, "{", `{"stream":true,`, 1)
+	body = strings.Replace(body, testModel, "gpt", 1)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request(http.MethodPost, messagesPath, body))
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "message_stop") || !strings.Contains(recorder.Body.String(), `"model":"gpt"`) {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestCodexRouteRequiresCredential(t *testing.T) {
+	previous := codexEndpoint
+	codexEndpoint = "https://codex.test/backend-api/codex/responses"
+	t.Cleanup(func() { codexEndpoint = previous })
+	file := writeFixture(t, "auth.json", codexCLIStore(t, codexToken(t, time.Now().Add(time.Hour))), 0o600)
+	config, err := LoadConfig(codexConfig(t, `{"mode":"codex_oauth","credential_file":"`+file+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	newTestRelay(t, config).ServeHTTP(recorder, request(http.MethodPost, messagesPath, strings.Replace(planBody, testModel, "gpt", 1)))
+	if recorder.Code != http.StatusUnauthorized || !strings.Contains(recorder.Body.String(), "run pi or codex") {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
