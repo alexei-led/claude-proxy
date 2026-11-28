@@ -112,7 +112,14 @@ claude-proxy run --config "${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy/chatgp
 claude-proxy run --config "${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy/chatgpt-accounts.json" -- claude --model codex-work/gpt-6.2-sol
 ```
 
-For `ce mp`, merge the example's upstreams and models into the profile it loads. Use the complete prefixed IDs in the router model catalog and tier rules. Failures and quota limits on one account never select another account automatically. A shared broker key authorizes every route it exposes. For clients that must only use one account, use separate broker configs, ports and access keys.
+For `ce mp`, merge the example's upstreams and models into the profile it loads. In the router catalog, copy your GPT model settings into two entries and set the following fields. In tier rules, `routes.<tier>.model` selects the router entry by its key.
+
+| Router model key | Router model `id` (proxy catalog ID) | `billing` | `account` |
+| --- | --- | --- | --- |
+| `codex` | `codex/gpt-6.2-sol` | `plan` | `codex` |
+| `codex-work` | `codex-work/gpt-6.2-sol` | `plan` | `codex-work` |
+
+The router's `account` field groups quota signals. The model ID determines which credential the proxy uses. The proxy returns upstream failures to the caller. If your router can choose an alternative model, limit its candidates to accounts permitted for the session. A shared broker key authorizes every route it exposes. For clients that must only use one account, use separate broker configs, ports and access keys.
 
 Switching the model in an existing conversation sends its visible history and tool results to the selected account. Start a new session to keep personal and work conversations separate. Broker-marked encrypted reasoning is replayed only within its original registration. Older unscoped reasoning is omitted on replay.
 
