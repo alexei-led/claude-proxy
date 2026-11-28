@@ -1,7 +1,7 @@
 # Configuration reference
 
 One process loads one configuration and its referenced secrets.
-The configuration and keys remain in memory until the process stops.
+Static keys remain in memory until the process stops. A ChatGPT route reads its separate renewable grant when needed.
 Changes require a restart.
 
 See [integration](integration.md) for the procedure.
@@ -11,6 +11,7 @@ See the [examples](../examples/) for complete JSON files.
 
 ```text
 claude-proxy --version
+claude-proxy codex-login --account-dir DIRECTORY
 claude-proxy --config PATH
 claude-proxy --config PATH --check
 claude-proxy run --config PATH -- COMMAND [ARGS]
@@ -115,10 +116,11 @@ The label is not a model prefix.
 
 | Field              | Required             | Meaning                                             |
 | ------------------ | -------------------- | --------------------------------------------------- |
-| `messages_url`     | Yes                  | Complete URL for native Anthropic Messages requests |
+| `messages_url`     | Yes                  | Complete upstream URL; fixed public Responses URL for ChatGPT plans |
 | `count_tokens_url` | No                   | Complete URL for native token-count requests        |
-| `auth.mode`        | Yes                  | One of the modes in the next table                  |
+| `auth.mode`        | Yes                  | One of the modes in the authentication table                  |
 | `auth.key_file`    | For server-key modes | File that contains the selected provider's key      |
+| `auth.account_dir` | For `chatgpt_plan` | Private registration directory, relative to configuration or absolute |
 | `retry`            | No                   | `{"max_attempts": N}`, see below                    |
 
 `retry.max_attempts` is the total number of tries per request, from 1 to 5. Omit `retry`, or use 1, for no retry. The relay re-sends only after an upstream 503 or 529 answer, or a failed connection dial, and waits 0.25 to 4 seconds between tries with jitter. It honors a `Retry-After`, in seconds or as an HTTP date, of up to 4 seconds and passes a longer one to the client. It never retries a timeout or a reset after the request was sent. The request log shows `retried ×N` and the cause of each retry, such as `(529,529)`. Each try gets its own `response_header_timeout`.
@@ -153,6 +155,7 @@ It removes this header before the upstream request.
 | `bearer`            | Required | `Authorization: Bearer` with the server-held key     |
 | `x_api_key`         | Required | `X-Api-Key` with the server-held key                 |
 | `none`              | None     | No credential                                        |
+| `chatgpt_plan`      | None     | Access token obtained from the selected plan registration |
 
 OAuth routes retain the client protocol, app and organization context.
 They remove conflicting API keys, cookies and proxy credentials.
@@ -165,7 +168,7 @@ Server-key and unauthenticated routes use this header allowlist:
 - `User-Agent`
 
 These routes receive no client OAuth, device, workspace or organization headers.
-All routes still receive the original body, including identity metadata.
+Native routes still receive client body metadata. The ChatGPT route builds a Responses request with the fields supported for plan usage.
 These routes lose only the `pattern` keywords in `tools[].input_schema`; see [HTTP endpoints](#http-endpoints).
 
 The server accepts only the configured Host and port.
@@ -217,12 +220,12 @@ POSTs require `application/json` and identity or absent Content-Encoding.
 A request needs one top-level, nonempty string `model`.
 Malformed JSON and duplicate or case-conflicting model fields are invalid.
 
-The proxy forwards original body bytes, raw queries and upstream response bytes.
+Native routes forward original body bytes, raw queries and upstream response bytes. See [ChatGPT plan setup](chatgpt-plan.md) for translation and plan-specific limits.
 On `bearer`, `x_api_key` and `none` routes it first removes every `pattern` schema keyword from tool input schemas,
 because third-party providers reject regexes Anthropic accepts.
 A property named `pattern` and data keywords such as `enum` or `default` stay intact.
-A request whose tool schemas hold no pattern keeps its original bytes.
-It does not parse SSE events, decompress responses or change native model IDs.
+In mixed profiles, the broker removes private ChatGPT reasoning blocks from native requests. Native messages requiring neither edit retain their original bytes.
+Native forwarding preserves SSE framing, compression and model IDs.
 An upstream 3xx, 4xx or 5xx response remains an upstream response.
 A broken stream ends without a synthetic completion or replay.
 

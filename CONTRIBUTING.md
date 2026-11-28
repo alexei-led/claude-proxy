@@ -97,7 +97,7 @@ It then runs the same checks on Linux and cross-builds macOS/Linux for amd64/arm
 The build job has read-only repository access.
 Only the publication job receives write access.
 
-Assets contain four binaries, LICENSE and SHA256SUMS.
+Assets contain four binaries, LICENSE, THIRD_PARTY_NOTICES.txt and SHA256SUMS. The notices are generated from the Go toolchain license and dependency metadata at the selected module versions.
 The publication job verifies checksums and uses the committed notes as its release body.
 Version tags publish regular releases and mark them latest.
 To promote an existing published version without rebuilding, run the

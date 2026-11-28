@@ -1,7 +1,7 @@
 # Architecture
 
 claude-proxy serves one immutable local profile per process. It can run in the foreground or as a launcher-managed broker.
-It forwards native Anthropic requests to explicitly configured upstreams.
+It forwards native Anthropic requests to explicitly configured upstreams. An opt-in ChatGPT route converts Messages and Responses inside the same process. The CLIProxyAPI dependency supplies the translators only. Listener lifecycle, authentication, model selection and transport limits remain under the existing broker and router.
 Model selection stays with the client or model-router.
 
 See [configuration](configuration.md) for the wire contract, schema and limits.
@@ -13,7 +13,7 @@ See [verification](verification.md) for evidence and open acceptance gates.
 | ID  | Constraint                                                                          |
 | --- | ----------------------------------------------------------------------------------- |
 | D1  | One Go binary with an embedded translator for explicit chatgpt_plan routes                                 |
-| D2  | Native Anthropic protocol on both sides, with no translation                        |
+| D2  | Native passthrough by default; translation only on explicit ChatGPT plan routes                        |
 | D3  | Independent personal/work processes, listeners and credentials                      |
 | D4  | Explicit destinations only, with no shared credential pool or account switching     |
 | D5  | Model metadata, classifier calls and routing policy stay in model-router            |
@@ -23,10 +23,10 @@ See [verification](verification.md) for evidence and open acceptance gates.
 | D9  | Explicit launcher-managed startup or manual operation; no login service or hot reload                    |
 | D10 | Process-local client configuration, with existing login and profile files unchanged |
 
-The proxy has no classifier, database, cache store, dashboard or provider SDK.
+The relay owns exact routing and admission. The ChatGPT adapter uses a pinned translator SDK.
 `run` discovers or starts a private managed broker and registers the client process before exec. `connect` attaches to an already started foreground server. Matching foreground servers are also discoverable by `run`; a repeated manual start reports an existing server without changing its mode.
 The managed generation snapshots only the selected configuration and referenced credentials. The attach-only `connect` reader still opens only that configuration and its local token.
-It does not manage OAuth login, refresh or account rotation.
+Claude Code owns the native Anthropic login. The separate ChatGPT registration is authorized explicitly and refreshed under a per-account lock shared by broker generations.
 It does not execute tools or add missing provider capabilities.
 
 ## Request flow
@@ -42,7 +42,7 @@ sequenceDiagram
     P-->>C: Same status/body, safe headers
 ```
 
-This diagram shows successful Messages forwarding.
+This diagram shows successful native Messages forwarding.
 The proxy authenticates the request, resolves the exact model ID and adds route credentials.
 Catalog requests stay local.
 The local key never reaches the upstream.
@@ -59,6 +59,8 @@ Cancellation and broken-stream behavior are defined by boundary C3.
 | `internal/relay/server.go`                | HTTP boundary, request limits and exact model lookup              |
 | `internal/relay/catalog.go`               | Complete local model catalog                                      |
 | `internal/relay/forward.go`               | ReverseProxy, shared transport and response filtering             |
+| `internal/chatgpt` | Loopback sign-in, verified identity, account storage and refresh |
+| `internal/relay/plan.go` | Translate a single request and stream with request-local state |
 | `internal/relay/process.go`               | Listener, request ownership and bounded shutdown                  |
 | `internal/relay/log.go` and `usage.go`    | Request outcomes, access records and passive usage reading        |
 | `internal/relay/stats.go`                 | In-process traffic counts, status stats and periodic summaries    |
@@ -73,18 +75,18 @@ There is no plugin interface or general routing framework.
 Model-router selects a native ID and effort.
 Claude Code constructs the request.
 The proxy reads enough JSON to select an upstream, then forwards the original bytes.
-One exception: on server-key and `none` routes it removes `pattern` keywords from tool input schemas.
+On server-key and `none` routes it removes `pattern` keywords from tool input schemas.
 Third-party providers validate those regexes in other dialects and reject the whole request;
-DeepSeek fails on Claude Code's `^[^\0]*$`. OAuth routes stay byte-exact.
+DeepSeek fails on Claude Code's `^[^\0]*$`. Native-only OAuth traffic stays byte-exact.
 
-The proxy does not interpret conversation history.
+The plan adapter tags its own reasoning signatures on responses. In mixed profiles it unwraps these on later GPT requests and omits only the tagged reasoning blocks on native requests. Tool calls, results and native signatures are preserved.
 New client fields remain opaque unless they affect safe request framing.
 Tool and thinking history can still be incompatible with the selected provider.
 
 ### C2: client configuration → proxy
 
 The client uses one loopback URL and a separate local header.
-Saved subscription OAuth remains the client's responsibility.
+Saved Anthropic subscription OAuth remains the client's responsibility.
 The proxy does not extract it from a credential store.
 
 Profiles are separate operational boundaries, not a sandbox.
@@ -96,7 +98,7 @@ The user remains responsible for account selection and destination approval.
 The configured model selects one explicit URL and authentication mode.
 ReverseProxy removes hop-by-hop headers before credential injection.
 OAuth routes retain session context.
-Other routes receive only allowed protocol headers and their selected server key.
+Server-key routes receive allowed protocol headers and their selected key. A ChatGPT request starts with new headers, a fixed HTTPS endpoint and the account-specific access token.
 
 The transport uses system TLS trust.
 It ignores ambient forward-proxy variables.
@@ -110,7 +112,7 @@ There is no fallback to another model or provider.
 
 A response body is never accumulated as a full stream.
 After response commitment, a transport error ends the connection.
-The proxy never inserts an error body or synthetic success into a partial stream.
+Native forwarding preserves transport failures. The ChatGPT adapter translates explicit upstream failure events to Anthropic errors and treats premature EOF as a broken stream.
 
 ### C4: catalog → mixed router profile
 

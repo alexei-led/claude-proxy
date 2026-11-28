@@ -6,9 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -23,6 +24,8 @@ import (
 	"golang.org/x/oauth2"
 )
 
+const testGrant = "demo-refresh-grant"
+const testSubject = "subject"
 const testClientID = "oaiapp_demo"
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -46,7 +49,9 @@ func TestRefreshSharesRotatingGrant(t *testing.T) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(dir, &registration{Access: "old-access", Refresh: "old-refresh", Client: testClientID, Subject: "sub"}); err != nil {
+	if err := withRegistration(t.Context(), dir, true, func(f *os.File, _ *registration) error {
+		return save(f, &registration{Access: "old-access", Refresh: "old-refresh", Client: testClientID, Subject: "sub"})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
@@ -72,8 +77,9 @@ func TestRefreshSharesRotatingGrant(t *testing.T) {
 	}
 }
 func TestLoginAndPlanPermission(t *testing.T) {
-	for _, deny := range []bool{false, true} {
-		t.Run(fmt.Sprintf("deny=%t", deny), func(t *testing.T) {
+	for _, scenario := range []string{"granted", "denied", "wrong nonce", "wrong audience"} {
+		t.Run(scenario, func(t *testing.T) {
+			deny := scenario != "granted"
 			dir := filepath.Join(t.TempDir(), "account")
 			privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 			if err != nil {
@@ -92,7 +98,14 @@ func TestLoginAndPlanPermission(t *testing.T) {
 				if r.URL.String() != tokenURL || r.FormValue(clientIDField) != testClientID || r.FormValue("redirect_uri") != p.Get("redirect_uri") || oauth2.S256ChallengeFromVerifier(r.FormValue("code_verifier")) != p.Get("code_challenge") {
 					t.Error("exchange does not match browser authorization")
 				}
-				claims, _ := json.Marshal(map[string]any{"iss": issuer, "aud": testClientID, "sub": "subject", "exp": time.Now().Add(time.Hour).Unix(), "nonce": p.Get("nonce")})
+				nonce, aud := p.Get("nonce"), testClientID
+				if scenario == "wrong nonce" {
+					nonce = "unrelated"
+				}
+				if scenario == "wrong audience" {
+					aud = "other-app"
+				}
+				claims, _ := json.Marshal(map[string]any{"iss": issuer, "aud": aud, "sub": testSubject, "exp": time.Now().Add(time.Hour).Unix(), "nonce": nonce})
 				object, e := signer.Sign(claims)
 				if e != nil {
 					return nil, e
@@ -102,7 +115,7 @@ func TestLoginAndPlanPermission(t *testing.T) {
 					return nil, e
 				}
 				scope := planScope
-				if deny {
+				if scenario == "denied" {
 					scope = "openid"
 				}
 				return jsonReply(tokenResponse{ID: token, Access: "demo-access", Refresh: "demo-refresh", Scope: scope, Lifetime: 3600})
@@ -149,5 +162,113 @@ func TestLoginAndPlanPermission(t *testing.T) {
 				t.Fatalf("account access: %v", err)
 			}
 		})
+	}
+}
+
+func TestRefreshAdmissionFailurePreservesGrant(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "account")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := withRegistration(t.Context(), dir, true, func(f *os.File, s *registration) error {
+		s.Client = testClientID
+		s.Subject = testSubject
+		s.Access = "valid"
+		s.Refresh = testGrant
+		s.Expires = time.Now().Add(30 * time.Second)
+		return save(f, s)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	fakeIdentityService(t, func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Body: http.NoBody}, nil
+	})
+	for range 3 {
+		value, err := Access(t.Context(), dir)
+		if err != nil || value != "valid" {
+			t.Fatalf("unexpired access during throttle: %v", err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("throttle sent %d requests", calls)
+	}
+	if err := withRegistration(t.Context(), dir, false, func(_ *os.File, s *registration) error {
+		if s.Refresh != testGrant {
+			t.Error("lost grant on throttle")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestRefreshAmbiguousFailureDoesNotReplay(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "account")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := withRegistration(t.Context(), dir, true, func(f *os.File, s *registration) error {
+		s.Client = testClientID
+		s.Subject = testSubject
+		s.Access = "expired"
+		s.Refresh = testGrant
+		return save(f, s)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	fakeIdentityService(t, func(r *http.Request) (*http.Response, error) {
+		calls++
+		httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{})
+		return nil, io.ErrUnexpectedEOF
+	})
+	for range 2 {
+		if _, err := Access(t.Context(), dir); !errors.Is(err, ErrLogin) {
+			t.Fatalf("ambiguous refresh: %v", err)
+		}
+	}
+	if calls != 1 {
+		t.Fatal("ambiguous rotating grant replayed")
+	}
+}
+func TestRefreshWindow(t *testing.T) {
+	for _, raw := range []string{`"2030-01-01T01:02:03Z"`, `1893459723`} {
+		var s registration
+		s.apply(tokenResponse{Access: "a", Refresh: "r", Lifetime: 25, Earliest: json.RawMessage(raw)})
+		s.Client = testClientID
+		s.Subject = testSubject
+		now := time.Unix(1893459723-10, 0)
+		s.Expires = now.Add(30 * time.Second)
+		if s.EarliestRefresh.Unix() != 1893459723 || s.due(now) || !s.due(now.Add(11*time.Second)) {
+			t.Fatal("ignored server's earliest refresh time")
+		}
+	}
+}
+
+func TestCredentialStoreValidation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "account")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, sessionFile)
+	if err := os.WriteFile(path, []byte("{} trailing data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Access(t.Context(), dir); !errors.Is(err, ErrLogin) {
+		t.Fatalf("malformed record: %v", err)
+	}
+	if err := withRegistration(t.Context(), dir, false, func(*os.File, *registration) error { t.Fatal("unvalidated record reached caller"); return nil }); err == nil {
+		t.Fatal("accepted malformed record")
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G302 -- fixture intentionally exercises rejection of broadly readable credentials.
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := withRegistration(t.Context(), dir, false, func(*os.File, *registration) error { t.Fatal("public credential file reached caller"); return nil }); err == nil {
+		t.Fatal("accepted broadly readable record")
 	}
 }

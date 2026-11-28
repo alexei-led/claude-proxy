@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alexei-led/claude-proxy/internal/chatgpt"
 )
 
 const planBody = `{"model":"exact-model","max_tokens":512,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_read","name":"Read","input":{"file":"go.mod"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_read","content":"module example"}]}]}`
@@ -41,6 +43,7 @@ func TestPlanRoute(t *testing.T) {
 	srv := newTestRelay(t, cfg)
 	started, canceled := make(chan struct{}), make(chan struct{})
 	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
 		if r.URL.RequestURI() != "/v1/responses" || r.Header.Get("Authorization") != "Bearer dummy-plan" || r.Header.Get(localKeyHeader) != "" || r.Header.Get("X-Api-Key") != "" {
 			t.Error("wrong upstream request or credentials")
 		}
@@ -154,5 +157,95 @@ func TestPlanQuotaErrorBeforeAndAfterFirstEvent(t *testing.T) {
 		if strings.Contains(recorder.Body.String(), "private detail") || !strings.Contains(recorder.Body.String(), "rate_limit_error") {
 			t.Fatal("quota error missing or unredacted")
 		}
+	}
+}
+
+func TestPlanTerminalIntegrity(t *testing.T) {
+	const created = "data: " + `{"type":"response.created","response":{"id":"r1","model":"model"}}` + "\n\n"
+	for _, tc := range []struct{ name, event string }{
+		{"missing response", `{"type":"response.completed"}`},
+		{"different response", `{"type":"response.completed","response":{"id":"r2","output":[]}}`},
+		{"failed status", `{"type":"response.completed","response":{"id":"r1","status":"failed","output":[]}}`},
+		{"absent output", `{"type":"response.completed","response":{"id":"r1"}}`},
+		{"interrupted arguments", `{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call","name":"Read","arguments":"{"}}`},
+		{"invalid terminal arguments", `{"type":"response.completed","response":{"id":"r1","output":[{"type":"function_call","call_id":"call","name":"Read","arguments":"{"}]}}`},
+		{"unfinished tool", `{"type":"response.incomplete","response":{"id":"r1","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","call_id":"call","name":"Read","arguments":"{}"}]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, stream := range []bool{false, true} {
+				recorder := httptest.NewRecorder()
+				w := &responseSummary{ResponseWriter: recorder}
+				err := writePlanEvents(t.Context(), w, strings.NewReader(created+"data: "+tc.event+"\n\n"), testModel, []byte(planBody), nil, stream)
+				if err == nil || strings.Contains(recorder.Body.String(), "message_stop") || strings.Contains(recorder.Body.String(), `"stop_reason":"tool_use"`) {
+					t.Fatalf("incomplete output acknowledged, stream=%t", stream)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanToolArgumentsIsolatedAcrossAgents(t *testing.T) {
+	for _, agent := range []string{"alice", "bob"} {
+		t.Run(agent, func(t *testing.T) {
+			t.Parallel()
+			src := strings.NewReader(strings.Join([]string{
+				`data: {"type":"response.created","response":{"id":"` + agent + `","model":"model"}}`,
+				`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"call_` + agent + `","name":"Read","arguments":""}}`,
+				`data: {"type":"response.function_call_arguments.delta","item_id":"fc","output_index":0,"delta":"{\"path\":"}`,
+				`data: {"type":"response.function_call_arguments.delta","item_id":"fc","output_index":0,"delta":"\"` + agent + `\"}"}`,
+				`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"call_` + agent + `","name":"Read","arguments":"{\"path\":\"` + agent + `\"}"}}`,
+				`data: {"type":"response.completed","response":{"id":"` + agent + `","model":"model","output":[{"type":"function_call","call_id":"call_` + agent + `","name":"Read","arguments":"{\"path\":\"` + agent + `\"}"}]}}`,
+			}, "\n\n") + "\n\n")
+			out := httptest.NewRecorder()
+			w := &responseSummary{ResponseWriter: out}
+			if err := writePlanEvents(t.Context(), w, src, testModel, []byte(planBody), nil, true); err != nil {
+				t.Fatal(err)
+			}
+			var arguments strings.Builder
+			var toolStarts int
+			for line := range strings.SplitSeq(out.Body.String(), "\n") {
+				data, ok := strings.CutPrefix(line, "data: ")
+				if !ok {
+					continue
+				}
+				var event struct {
+					Type  string                          `json:"type"`
+					Block struct{ Type, ID, Name string } `json:"content_block"`
+					Delta struct {
+						Partial string `json:"partial_json"`
+					} `json:"delta"`
+				}
+				if err := json.Unmarshal([]byte(data), &event); err != nil {
+					t.Fatal(err)
+				}
+				if event.Block.Type == "tool_use" {
+					toolStarts++
+					if event.Block.ID != "call_"+agent || event.Block.Name != "Read" {
+						t.Fatalf("wrong tool call: %+v", event.Block)
+					}
+				}
+				arguments.WriteString(event.Delta.Partial)
+			}
+			if toolStarts != 1 || arguments.String() != `{"path":"`+agent+`"}` || !strings.Contains(out.Body.String(), `"stop_reason":"tool_use"`) {
+				t.Fatalf("incorrect tool result %s", out.Body.String())
+			}
+		})
+	}
+}
+
+func TestPlanTransportFailureStatus(t *testing.T) {
+	if got := upstreamFailureStatus(t.Context(), chatgpt.ErrUnavailable); got != http.StatusServiceUnavailable {
+		t.Errorf("refresh service outage classified %d", got)
+	}
+	if got := upstreamFailureStatus(t.Context(), chatgpt.ErrLogin); got != http.StatusUnauthorized {
+		t.Errorf("missing plan grant classified %d", got)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := upstreamFailureStatus(ctx, context.Canceled); got != statusClientClosed {
+		t.Errorf("client cancellation classified %d", got)
+	}
+	if got := upstreamFailureStatus(t.Context(), context.DeadlineExceeded); got != http.StatusGatewayTimeout {
+		t.Errorf("upstream timeout classified %d", got)
 	}
 }

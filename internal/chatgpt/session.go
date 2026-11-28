@@ -2,17 +2,19 @@
 package chatgpt
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,142 +29,153 @@ const (
 type registration struct {
 	Host, Client, Subject, Access, Refresh string
 	Expires                                time.Time
+	EarliestRefresh                        time.Time `json:",omitzero"`
+	RetryAfter                             time.Time `json:",omitzero"`
 }
 type tokenResponse struct {
-	Access   string `json:"access_token"`
-	Refresh  string `json:"refresh_token"`
-	ID       string `json:"id_token"`
-	Scope    string `json:"scope"`
-	Lifetime int64  `json:"expires_in"`
+	Access   string          `json:"access_token"`
+	Refresh  string          `json:"refresh_token"`
+	ID       string          `json:"id_token"`
+	Scope    string          `json:"scope"`
+	Lifetime int64           `json:"expires_in"`
+	Earliest json.RawMessage `json:"earliest_refresh_at,omitempty"`
 }
 
-var client = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-var errLogin = errors.New("ChatGPT authorization required: run claude-proxy codex-login")
+// Authentication follows the same direct-only transport policy as inference.
+var client = &http.Client{
+	Transport: &http.Transport{
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+	},
+	Timeout:       30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// ErrLogin means the operator must authorize or reauthorize this account.
+var ErrLogin = errors.New("ChatGPT authorization required: run claude-proxy codex-login")
+
+// ErrUnavailable means the selected plan credential service is temporarily unavailable.
+var ErrUnavailable = errors.New("ChatGPT credentials temporarily unavailable")
 
 func exchange(ctx context.Context, form url.Values) (tokenResponse, error) {
 	form.Set("resource", resource)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return tokenResponse{}, errLogin
+		return tokenResponse{}, ErrLogin
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := client.Do(req)
+	req.GetBody = nil // An OAuth code or rotating grant is single-use.
+	// A failed dial or TLS handshake cannot have spent a rotating grant.
+	var connected atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if err != nil {
-		return tokenResponse{}, errors.New("ChatGPT token endpoint unavailable")
+		if !connected.Load() {
+			return tokenResponse{}, ErrUnavailable
+		}
+		// A reply lost after connection establishment has an ambiguous outcome.
+		return tokenResponse{}, ErrLogin
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		return tokenResponse{}, ErrUnavailable
+	}
 	var t tokenResponse
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&t) != nil || t.Access == "" || t.Refresh == "" || t.Lifetime <= 0 || t.Lifetime > 86400 {
-		return tokenResponse{}, errLogin
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCredentialBytes+1))
+	if resp.StatusCode != http.StatusOK || err != nil || len(body) > maxCredentialBytes || json.Unmarshal(body, &t) != nil {
+		return tokenResponse{}, ErrLogin
 	}
 	return t, nil
+}
+
+func (t tokenResponse) renewable() bool {
+	return t.Access != "" && t.Refresh != "" && t.Lifetime > 0 && t.Lifetime <= 86400
 }
 
 func (s *registration) apply(t tokenResponse) {
 	s.Access = t.Access
 	s.Refresh = t.Refresh
 	s.Expires = time.Now().Add(time.Duration(t.Lifetime) * time.Second)
+	s.EarliestRefresh = time.Time{}
+	s.RetryAfter = time.Time{}
+	if raw := bytes.TrimSpace(t.Earliest); len(raw) > 0 {
+		var unix int64
+		if json.Unmarshal(raw, &unix) == nil && unix > 0 {
+			s.EarliestRefresh = time.Unix(unix, 0).UTC()
+		} else {
+			_ = json.Unmarshal(raw, &s.EarliestRefresh)
+		}
+	}
 }
 
-// locked coordinates independent broker generations through the directory inode.
-func locked(ctx context.Context, dir string, fn func(*registration) error) error {
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0) // #nosec G304 -- operator-selected private credential directory.
-	if err != nil {
-		return errLogin
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return errLogin
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() || info.Mode().Perm()&0077 != 0 {
-		return errors.New("ChatGPT directory must be private and owned by the current user")
-	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) {
-			return errLogin
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
-	var s registration
-	path := filepath.Join(dir, sessionFile)
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- fixed name in owned directory.
-	if err == nil {
-		stat, e := file.Stat()
-		if e != nil || !stat.Mode().IsRegular() || stat.Mode().Perm()&0077 != 0 {
-			_ = file.Close()
-			return errLogin
-		}
-		err = json.NewDecoder(io.LimitReader(file, 1<<20)).Decode(&s)
-		_ = file.Close()
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errLogin
-	}
-	return fn(&s)
-}
-
-func save(dir string, s *registration) error {
-	f, err := os.CreateTemp(dir, ".registration-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(f.Name()) }()
-	if err = json.NewEncoder(f).Encode(s); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), filepath.Join(dir, sessionFile))
-}
-
-// Access returns a plan token, serializing rotating refresh grants across processes.
+// Access returns a plan token. A shared lock allows ordinary requests to
+// proceed concurrently. A renewal re-reads under an exclusive lock because a
+// different broker generation may already have renewed the grant.
 func Access(ctx context.Context, dir string) (string, error) {
 	var access string
-	err := locked(ctx, dir, func(s *registration) error {
-		if s.Client == "" || s.Subject == "" || s.Access == "" {
-			return errLogin
+	err := withRegistration(ctx, dir, false, func(_ *os.File, s *registration) error {
+		if !s.due(time.Now()) {
+			access = s.Access
 		}
-		if time.Until(s.Expires) < time.Minute {
-			if s.Refresh == "" {
-				return errLogin
+		return nil
+	})
+	if err != nil || access != "" {
+		return access, err
+	}
+	err = withRegistration(ctx, dir, true, func(f *os.File, s *registration) error {
+		now := time.Now()
+		if !s.due(now) {
+			access = s.Access
+			return nil
+		}
+		if s.Client == "" || s.Subject == "" || s.Refresh == "" {
+			return ErrLogin
+		}
+		if now.Before(s.RetryAfter) || now.Before(s.EarliestRefresh) {
+			return ErrUnavailable
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		refresh := s.Refresh
+		// Persist a spent marker before sending: an interrupted process must never
+		// replay a grant whose exchange may have succeeded.
+		s.Refresh = ""
+		if err := save(f, s); err != nil {
+			return err
+		}
+		t, err := exchange(context.WithoutCancel(ctx), url.Values{"grant_type": {"refresh_token"}, clientIDField: {s.Client}, "refresh_token": {refresh}})
+		if errors.Is(err, ErrUnavailable) {
+			// Got an explicit throttle/outage or failed before obtaining a connection.
+			s.Refresh = refresh
+			s.RetryAfter = time.Now().Add(15 * time.Second)
+			if e := save(f, s); e != nil {
+				return e
 			}
-			// Consume the rotating grant before sending. If the reply is lost, require
-			// a fresh sign-in instead of replaying a possibly consumed token.
-			refresh := s.Refresh
-			s.Refresh = ""
-			if err := save(dir, s); err != nil {
-				return err
+			if time.Now().Before(s.Expires) {
+				access = s.Access
+				return nil
 			}
-			// One interrupted agent must not cancel credential rotation for its peers.
-			t, err := exchange(context.WithoutCancel(ctx), url.Values{"grant_type": {"refresh_token"}, clientIDField: {s.Client}, "refresh_token": {refresh}})
-			if err != nil {
-				return err
-			}
-			if t.Scope != "" && !slices.Contains(strings.Fields(t.Scope), planScope) {
-				return errLogin
-			}
-			s.apply(t)
-			if err = save(dir, s); err != nil {
-				return err
-			}
+		}
+		if err != nil {
+			return err
+		}
+		if !t.renewable() || (t.Scope != "" && !slices.Contains(strings.Fields(t.Scope), planScope)) {
+			return ErrLogin
+		}
+		s.apply(t)
+		if err := save(f, s); err != nil {
+			return err
 		}
 		access = s.Access
 		return nil
 	})
 	return access, err
+}
+func (s *registration) due(now time.Time) bool {
+	if s.Client == "" || s.Subject == "" || s.Access == "" || !now.Before(s.Expires) {
+		return true
+	}
+	return !now.Add(time.Minute).Before(s.Expires) && !now.Before(s.EarliestRefresh) && !now.Before(s.RetryAfter)
 }

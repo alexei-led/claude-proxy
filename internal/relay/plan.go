@@ -8,13 +8,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator/builtin"
 
 	"github.com/alexei-led/claude-proxy/internal/chatgpt"
+)
+
+// CLIProxyAPI retains tool arguments and deferred events across SSE frames. Bound
+// the entire translated stream as well as the largest single upstream event.
+const maxPlanStreamBytes = 2 * maxBodyBytes
+
+const (
+	planCreated    = "response.created"
+	planCompleted  = "response.completed"
+	planIncomplete = "response.incomplete"
 )
 
 // planRequest constrains the converter output to fields accepted for plan usage.
@@ -39,13 +52,14 @@ func planRequest(ctx context.Context, model string, original []byte) ([]byte, er
 
 func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, route *upstream, body []byte) {
 	var args struct {
-		Stream   bool              `json:"stream"`
-		Messages []json.RawMessage `json:"messages"`
+		Stream   bool       `json:"stream"`
+		Messages []struct{} `json:"messages"`
 	}
 	if json.Unmarshal(body, &args) != nil || len(args.Messages) == 0 {
 		localError(w, http.StatusBadRequest)
 		return
 	}
+	body = planInputHistory(body)
 	converted, err := planRequest(r.Context(), model, body)
 	if err != nil {
 		localError(w, http.StatusBadRequest)
@@ -53,7 +67,13 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, ro
 	}
 	access, err := chatgpt.Access(r.Context(), route.accountDir)
 	if err != nil {
-		localError(w, http.StatusUnauthorized)
+		status := upstreamFailureStatus(r.Context(), err)
+		if status == http.StatusServiceUnavailable {
+			w.category = apiError
+			planError(w, status)
+		} else {
+			localError(w, status)
+		}
 		return
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, planEndpoint, io.NopCloser(bytes.NewReader(converted)))
@@ -69,110 +89,231 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, ro
 	w.usage = &usageTap{}
 	resp, err := s.transport.RoundTrip(req)
 	if err != nil {
-		localError(w, http.StatusBadGateway)
+		localError(w, upstreamFailureStatus(r.Context(), err))
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if id := upstreamRequestID(resp.Header); id != "" {
+		w.Header().Set("Request-Id", id)
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	if resp.StatusCode != http.StatusOK {
 		status := resp.StatusCode
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
-		if retry := resp.Header.Get("Retry-After"); retry != "" {
-			w.Header().Set("Retry-After", retry)
+		if _, ok := retryAfter(resp.Header, time.Now()); ok {
+			w.Header().Set("Retry-After", resp.Header.Get("Retry-After"))
 		}
 		planError(w, status)
 		return
 	}
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || media != "text/event-stream" {
+		planError(w, http.StatusBadGateway)
+		return
+	}
 	if err = writePlanEvents(r.Context(), w, resp.Body, model, body, converted, args.Stream); err != nil {
 		if w.status == 0 {
-			planError(w, http.StatusBadGateway)
+			planError(w, upstreamFailureStatus(r.Context(), err))
 			return
 		}
 		panic(http.ErrAbortHandler)
 	}
 }
 
+func upstreamFailureStatus(ctx context.Context, err error) int {
+	var networkErr net.Error
+	switch {
+	case ctx.Err() != nil:
+		return statusClientClosed
+	case errors.As(err, &networkErr) && networkErr.Timeout():
+		return http.StatusGatewayTimeout
+	case errors.Is(err, chatgpt.ErrUnavailable):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, chatgpt.ErrLogin):
+		return http.StatusUnauthorized
+	default:
+		return http.StatusBadGateway
+	}
+}
+
 func planErrorBody(status int) []byte {
-	kind := "api_error"
-	if status == http.StatusTooManyRequests {
-		kind = "rate_limit_error"
+	kind, _ := errorDetails(status)
+	if status >= 500 && status != http.StatusGatewayTimeout {
+		kind = apiError
 	}
-	if status == http.StatusUnauthorized {
-		kind = "authentication_error"
+	message := "ChatGPT plan request failed."
+	if status == http.StatusServiceUnavailable {
+		message = "ChatGPT plan service is temporarily unavailable."
 	}
-	out, _ := json.Marshal(map[string]any{"type": eventError, eventError: map[string]string{"type": kind, "message": "ChatGPT plan request failed."}})
+	out, _ := json.Marshal(map[string]any{"type": eventError, eventError: map[string]string{"type": kind, "message": message}})
 	return out
 }
+
 func planError(w *responseSummary, status int) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(planErrorBody(status))
 }
 
+type planToolCall struct {
+	Type      string `json:"type"`
+	Status    string `json:"status"`
+	Name      string `json:"name"`
+	CallID    string `json:"call_id"`
+	Arguments string `json:"arguments"`
+}
+
+func (call planToolCall) validate() error {
+	if call.Type != "function_call" {
+		return nil
+	}
+	args := strings.TrimSpace(call.Arguments)
+	if call.CallID == "" || call.Name == "" || (call.Status != "" && call.Status != "completed") || !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
+		return errors.New("incomplete function call in Responses output")
+	}
+	return nil
+}
+
+type planEvent struct {
+	Type     string       `json:"type"`
+	Item     planToolCall `json:"item"`
+	Response *struct {
+		ID         string          `json:"id"`
+		Status     string          `json:"status"`
+		Output     json.RawMessage `json:"output"`
+		Incomplete struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
+	} `json:"response"`
+}
+
+// The SDK substitutes an empty input object for invalid completed tool arguments.
+// Check the original response before handing its calls back to Claude Code.
+func (e planEvent) validateTerminal(created string) error {
+	r := e.Response
+	if r == nil || r.ID == "" || (created != "" && created != r.ID) || (r.Status != "" && "response."+r.Status != e.Type) {
+		return errors.New("invalid Responses terminal event")
+	}
+	if e.Type == planIncomplete && r.Incomplete.Reason != "max_output_tokens" && r.Incomplete.Reason != "content_filter" {
+		return errors.New("unknown incomplete result")
+	}
+	dec := json.NewDecoder(bytes.NewReader(r.Output))
+	if token, err := dec.Token(); err != nil || token != json.Delim('[') {
+		return errors.New("missing terminal response output")
+	}
+	for dec.More() {
+		var item planToolCall
+		if err := dec.Decode(&item); err != nil {
+			return err
+		}
+		if item.Type == "function_call" && e.Type == planIncomplete {
+			return errors.New("incomplete response contains tool calls")
+		}
+		if err := item.validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readPlanEvent(scanner *bufio.Scanner, data *bytes.Buffer) ([]byte, error) {
+	data.Reset()
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 && data.Len() > 0 {
+			return bytes.TrimSpace(data.Bytes()), nil
+		}
+		part, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
+			continue
+		}
+		part = bytes.TrimPrefix(part, []byte(" "))
+		if data.Len()+len(part)+1 > maxBodyBytes {
+			return nil, errors.New("oversize Responses event")
+		}
+		data.Write(part)
+		data.WriteByte('\n')
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return nil, io.ErrUnexpectedEOF
+}
+
 func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, model string, original, converted []byte, stream bool) error {
-	scanner := bufio.NewScanner(src)
+	scanner := bufio.NewScanner(io.LimitReader(src, maxPlanStreamBytes))
 	scanner.Buffer(make([]byte, 4096), maxBodyBytes)
 	var state any
+	var history planStreamHistory
 	var data bytes.Buffer
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "data:") {
-			part := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
-			if data.Len()+len(part)+1 > maxBodyBytes {
-				return errors.New("oversize Responses event")
-			}
-			data.WriteString(part)
-			data.WriteByte('\n')
-			continue
+	var created string
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if line != "" || data.Len() == 0 {
-			continue
+		event, err := readPlanEvent(scanner, &data)
+		if err != nil {
+			return err
 		}
-		event := bytes.TrimSpace(data.Bytes())
-		var header struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal(event, &header) != nil {
+		var h planEvent
+		if err = json.Unmarshal(event, &h); err != nil || h.Type == "" {
 			return errors.New("invalid Responses event")
 		}
-		if header.Type == "response.failed" || header.Type == eventError {
+		if h.Type == "response.failed" || h.Type == eventError {
 			return writePlanFailure(w, event)
 		}
-		done := header.Type == "response.completed" || header.Type == "response.incomplete"
-		reg := builtin.Registry()
+		if h.Type == planCreated {
+			if created != "" || h.Response == nil || h.Response.ID == "" {
+				return errors.New("invalid Responses start")
+			}
+			created = h.Response.ID
+		}
+		done := h.Type == planCompleted || h.Type == planIncomplete
+		if done {
+			if err = h.validateTerminal(created); err != nil {
+				return err
+			}
+		}
+		if h.Type == "response.output_item.done" {
+			if err = h.Item.validate(); err != nil {
+				return err
+			}
+		}
 		if stream {
-			chunks := reg.TranslateStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, append([]byte("data: "), event...), &state)
+			if created == "" {
+				return errors.New("missing response.created")
+			}
+			chunks := builtin.Registry().TranslateStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, append([]byte("data: "), event...), &state)
 			for _, chunk := range chunks {
 				if len(chunk) == 0 {
 					continue
 				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				if _, err := w.Write(chunk); err != nil {
+				if w.status == 0 {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				if _, err = w.Write(history.mark(chunk)); err != nil {
 					return err
 				}
-				if err := w.FlushError(); err != nil {
+				if err = w.FlushError(); err != nil {
 					return err
 				}
 			}
 		} else if done {
-			out := reg.TranslateNonStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, event, &state)
+			out := builtin.Registry().TranslateNonStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, event, &state)
 			if len(out) == 0 {
 				return errors.New("empty translated response")
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, err := w.Write(out)
+			_, err = w.Write(markPlanJSON(out))
 			return err
 		}
 		if done {
 			return nil
 		}
-		data.Reset()
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	return io.ErrUnexpectedEOF
 }
 
 func writePlanFailure(w *responseSummary, event []byte) error {
