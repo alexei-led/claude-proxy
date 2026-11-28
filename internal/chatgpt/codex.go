@@ -25,6 +25,7 @@ const (
 	codexClientID       = "app_EMoamEEZ73f0CkXaXp7hrann" // #nosec G101 -- public OAuth client identifier.
 	codexRefreshSkew    = 5 * time.Minute
 	codexRefreshRetry   = 15 * time.Second
+	codexRepairLockWait = 250 * time.Millisecond
 	codexRequestTimeout = 30 * time.Second
 	credentialReadTries = 3
 	credentialReadPoll  = 10 * time.Millisecond
@@ -197,16 +198,13 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 			return codexCredential{}, ErrCodexUnavailable
 		}
 	}
-	unlock, err := lockCredential(ctx, s.file, s.format)
+	lockWait := codexLockWait
+	if repairing {
+		lockWait = codexRepairLockWait
+	}
+	unlock, err := lockCredential(ctx, s.file, s.format, lockWait)
 	if err != nil {
-		if s.fallback != nil && s.fallbackFor == credential.refresh && time.Now().Before(s.fallback.expires) {
-			return *s.fallback, nil
-		}
-		// An unusable or contended lock must not reject a still-valid token.
-		if errors.Is(err, ErrCodexUnavailable) && time.Now().Before(credential.expires) {
-			return credential, nil
-		}
-		return codexCredential{}, err
+		return s.lockFailure(credential, repairing, err)
 	}
 	locked := true
 	defer func() {
@@ -221,9 +219,11 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 	if !credential.due(time.Now()) {
 		return credential, nil
 	}
-	if credential, served := s.repairLocked(credential); served {
-		return credential, nil
+	repaired, served := s.repairLocked(credential)
+	if served {
+		return repaired, nil
 	}
+	credential = repaired
 	if cached, ok, cachedErr := s.cached(credential); ok {
 		return cached, cachedErr
 	}
@@ -286,8 +286,22 @@ func (s *CodexSource) settle(credential codexCredential, spent string, tokens co
 	return rotated, nil
 }
 
-// cached reports an in-memory grant for the file state just read: either a
-// rotated grant the store could not take, or the token whose exchange is spent.
+// lockFailure keeps a still-valid token, or a rotated grant held in memory,
+// usable when the owner's lock is unavailable or contended.
+func (s *CodexSource) lockFailure(credential codexCredential, repairing bool, err error) (codexCredential, error) {
+	if repairing {
+		s.persistAfter = time.Now().Add(codexPersistRetry)
+	}
+	if s.fallback != nil && s.fallbackFor == credential.refresh && time.Now().Before(s.fallback.expires) {
+		return *s.fallback, nil
+	}
+	if errors.Is(err, ErrCodexUnavailable) && time.Now().Before(credential.expires) {
+		return credential, nil
+	}
+	return codexCredential{}, err
+}
+
+// cached reports the in-memory state of a token whose exchange is spent.
 func (s *CodexSource) cached(credential codexCredential) (codexCredential, bool, error) {
 	now := time.Now()
 	if s.spent == "" {

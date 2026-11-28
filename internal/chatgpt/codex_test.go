@@ -1047,6 +1047,8 @@ func TestCodexPersistRepairsAfterFallbackExpiry(t *testing.T) {
 			if err := os.Chmod(directory, 0o500); err != nil { // #nosec G302 -- a directory needs owner read and execute.
 				return nil, err
 			}
+		} else if got := request.FormValue(refreshTokenField); got != codexTestRefreshNew {
+			t.Errorf("second exchange refresh = %q, want the repaired grant", got)
 		}
 		return respond(request)
 	})
