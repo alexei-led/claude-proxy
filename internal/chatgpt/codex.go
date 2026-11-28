@@ -25,7 +25,6 @@ const (
 	codexClientID       = "app_EMoamEEZ73f0CkXaXp7hrann" // #nosec G101 -- public OAuth client identifier.
 	codexRefreshSkew    = 5 * time.Minute
 	codexRefreshRetry   = 15 * time.Second
-	codexRepairLockWait = 250 * time.Millisecond
 	codexRequestTimeout = 30 * time.Second
 	credentialReadTries = 3
 	credentialReadPoll  = 10 * time.Millisecond
@@ -179,20 +178,30 @@ func readCodexCredential(path, selection string) (codexCredential, error) {
 
 // renew runs with CodexSource.mu held.
 func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (codexCredential, error) {
-	if repaired, ok := s.retryPersist(ctx, credential); ok {
-		return repaired, nil
+	now := time.Now()
+	if s.fallback != nil && s.fallbackFor != credential.refresh {
+		s.clearFallback()
 	}
-	if cached, ok, cachedErr := s.cached(credential); ok {
-		return cached, cachedErr
+	repairing := s.fallback != nil && s.fallbackFor == credential.refresh
+	if repairing && now.Before(s.persistAfter) && now.Before(s.fallback.expires) {
+		return *s.fallback, nil
 	}
-	if now := time.Now(); now.Before(s.retryAfter) {
-		if now.Before(credential.expires) {
-			return credential, nil
+	if !repairing {
+		if cached, ok, cachedErr := s.cached(credential); ok {
+			return cached, cachedErr
 		}
-		return codexCredential{}, ErrCodexUnavailable
+		if now.Before(s.retryAfter) {
+			if now.Before(credential.expires) {
+				return credential, nil
+			}
+			return codexCredential{}, ErrCodexUnavailable
+		}
 	}
-	unlock, err := lockCredential(ctx, s.file, s.format, codexLockWait)
+	unlock, err := lockCredential(ctx, s.file, s.format)
 	if err != nil {
+		if s.fallback != nil && s.fallbackFor == credential.refresh && time.Now().Before(s.fallback.expires) {
+			return *s.fallback, nil
+		}
 		// An unusable or contended lock must not reject a still-valid token.
 		if errors.Is(err, ErrCodexUnavailable) && time.Now().Before(credential.expires) {
 			return credential, nil
@@ -210,6 +219,9 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		return codexCredential{}, err
 	}
 	if !credential.due(time.Now()) {
+		return credential, nil
+	}
+	if credential, served := s.repairLocked(credential); served {
 		return credential, nil
 	}
 	if cached, ok, cachedErr := s.cached(credential); ok {
@@ -248,11 +260,15 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		}
 		return codexCredential{}, err
 	}
+	return s.settle(credential, spent, tokens)
+}
+
+// settle adopts the token response, which is authoritative, and persists it.
+func (s *CodexSource) settle(credential codexCredential, spent string, tokens codexTokens) (codexCredential, error) {
 	account, _, err := tokenIdentity(tokens.access)
 	if err != nil || account == "" {
 		return codexCredential{}, ErrCodexCredentials
 	}
-	// The token response is authoritative: adopt its account and persist it.
 	rotated := credential
 	rotated.access = tokens.access
 	rotated.refresh = tokens.refresh
@@ -264,7 +280,7 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		s.fallback, s.fallbackFor, s.fallbackID = &rotated, spent, tokens.id
 		s.persistAfter = time.Now().Add(codexPersistRetry)
 		s.spent, s.spentErr = spent, ErrCodexCredentials
-		return rotated, nil
+		return rotated, nil //nolint:nilerr // The rotated grant is served from memory while write-back is retried.
 	}
 	s.forgetSpent()
 	return rotated, nil
@@ -298,55 +314,45 @@ func (s *CodexSource) clearFallback() {
 	s.fallback, s.fallbackFor, s.fallbackID = nil, "", ""
 }
 
-// retryPersist repairs a rotated grant the store could not take once it can.
-// It runs with CodexSource.mu held.
-func (s *CodexSource) retryPersist(ctx context.Context, credential codexCredential) (codexCredential, bool) {
+// repairLocked persists an in-memory rotated grant when the store allows it. It
+// runs with the owner's lock held and the credential freshly re-read. A grant
+// that is persisted but already due returns served=false so renewal continues
+// with the newly saved refresh token.
+func (s *CodexSource) repairLocked(credential codexCredential) (codexCredential, bool) {
 	if s.fallback == nil {
-		return codexCredential{}, false
+		return credential, false
 	}
 	if s.fallbackFor != credential.refresh {
 		s.clearFallback()
-		return codexCredential{}, false
+		return credential, false
 	}
 	now := time.Now()
-	if now.Before(s.persistAfter) || !now.Before(s.fallback.expires) {
+	if now.Before(s.persistAfter) {
 		if now.Before(s.fallback.expires) {
 			return *s.fallback, true
 		}
-		return codexCredential{}, false
+		return credential, false
 	}
-	unlock, err := lockCredential(ctx, s.file, s.format, codexRepairLockWait)
-	if err != nil {
-		s.persistAfter = time.Now().Add(codexPersistRetry)
-		if time.Now().Before(s.fallback.expires) {
+	if err := requireWritable(s.file); err != nil {
+		s.persistAfter = now.Add(codexPersistRetry)
+		if now.Before(s.fallback.expires) {
 			return *s.fallback, true
 		}
-		return codexCredential{}, false
+		return credential, false
 	}
-	defer unlock()
-	current, err := s.current()
-	if err != nil {
-		s.persistAfter = time.Now().Add(codexPersistRetry)
-		if time.Now().Before(s.fallback.expires) {
+	if err := s.persist(*s.fallback, s.fallbackID); err != nil {
+		s.persistAfter = now.Add(codexPersistRetry)
+		if now.Before(s.fallback.expires) {
 			return *s.fallback, true
 		}
-		return codexCredential{}, false
-	}
-	if current.refresh != s.fallbackFor {
-		// The owner signed in or rotated first; its grant takes precedence.
-		s.clearFallback()
-		return codexCredential{}, false
-	}
-	if err = s.persist(*s.fallback, s.fallbackID); err != nil {
-		s.persistAfter = time.Now().Add(codexPersistRetry)
-		if time.Now().Before(s.fallback.expires) {
-			return *s.fallback, true
-		}
-		return codexCredential{}, false
+		return credential, false
 	}
 	settled := *s.fallback
 	s.clearFallback()
 	s.forgetSpent()
+	if settled.due(now) {
+		return settled, false
+	}
 	return settled, true
 }
 

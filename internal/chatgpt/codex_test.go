@@ -31,7 +31,9 @@ const (
 	tokensField        = "tokens"
 	accessTokenField   = "access_token"
 	accessField        = "access"
+	accountField       = "accountId"
 	apiKeyType         = "api_key"
+	expiresField       = "expires"
 	issuerField        = "issuer"
 	keepKey            = "keep-me"
 	otherEntry         = "other"
@@ -61,7 +63,7 @@ func piStoreWith(t *testing.T, path, access, refresh string, expires time.Time) 
 	document := map[string]any{
 		piSelection: map[string]any{
 			typeField: oauthType, accessField: access, refreshField: refresh,
-			"expires": expires.UnixMilli(), "accountId": codexTestAccount,
+			expiresField: expires.UnixMilli(), accountField: codexTestAccount,
 		},
 		otherEntry: map[string]any{typeField: apiKeyType, "key": keepKey},
 	}
@@ -806,7 +808,7 @@ func TestCodexRefreshWaitsForOwnerCommit(t *testing.T) {
 	peerDocument, err := json.Marshal(map[string]any{
 		piSelection: map[string]any{
 			typeField: oauthType, accessField: peerAccess, refreshField: "refresh-peer",
-			"expires": time.Now().Add(time.Hour).UnixMilli(), "accountId": codexTestAccount,
+			expiresField: time.Now().Add(time.Hour).UnixMilli(), accountField: codexTestAccount,
 		},
 		otherEntry: map[string]any{typeField: apiKeyType, "key": keepKey},
 	})
@@ -937,6 +939,137 @@ func TestCodexPersistRetriesAfterStoreRecovers(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("refresh calls = %d", calls.Load())
+	}
+}
+
+func TestCodexPersistKeepsReadOnlyFile(t *testing.T) {
+	previous := codexPersistRetry
+	codexPersistRetry = time.Millisecond
+	t.Cleanup(func() { codexPersistRetry = previous })
+	directory := t.TempDir()
+	path := filepath.Join(directory, "auth.json")
+	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+	respond := tokenResponseBody(t, codexTestAccount, time.Hour) //nolint:bodyclose // The code under test closes the response.
+	fakeCodexTokenService(t, func(request *http.Request) (*http.Response, error) {
+		if err := os.Chmod(directory, 0o500); err != nil { // #nosec G302 -- a directory needs owner read and execute.
+			return nil, err
+		}
+		return respond(request)
+	})
+	t.Cleanup(func() { _ = os.Chmod(directory, 0o700) }) // #nosec G302 -- restore a directory.
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.Access(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(directory, 0o700); err != nil { // #nosec G302 -- restore a directory.
+		t.Fatal(err)
+	}
+	if err = os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	before := readFile(t, path)
+	if err = os.RemoveAll(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * codexPersistRetry)
+	if _, err = source.Access(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if string(readFile(t, path)) != string(before) {
+		t.Fatal("repair rewrote a read-only credential")
+	}
+	if info, statErr := os.Stat(path); statErr != nil || info.Mode().Perm() != 0o400 {
+		t.Fatal("repair changed the credential mode")
+	}
+}
+
+func TestCodexPersistRepairsAfterOwnerSwitch(t *testing.T) {
+	previous := codexPersistRetry
+	codexPersistRetry = time.Millisecond
+	t.Cleanup(func() { codexPersistRetry = previous })
+	directory := t.TempDir()
+	path := filepath.Join(directory, "auth.json")
+	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+	respond := tokenResponseBody(t, codexTestAccount, time.Hour) //nolint:bodyclose // The code under test closes the response.
+	fakeCodexTokenService(t, func(request *http.Request) (*http.Response, error) {
+		if err := os.Chmod(directory, 0o500); err != nil { // #nosec G302 -- a directory needs owner read and execute.
+			return nil, err
+		}
+		return respond(request)
+	})
+	t.Cleanup(func() { _ = os.Chmod(directory, 0o700) }) // #nosec G302 -- restore a directory.
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.Access(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(directory, 0o700); err != nil { // #nosec G302 -- restore a directory.
+		t.Fatal(err)
+	}
+	ownerAccess := codexJWT(t, codexTestAccount, time.Now().Add(time.Hour))
+	writeDocument(t, path, map[string]any{
+		piSelection: map[string]any{
+			typeField: oauthType, accessField: ownerAccess, refreshField: "owner-refresh",
+			expiresField: time.Now().Add(time.Hour).UnixMilli(), accountField: codexTestAccount,
+		},
+	})
+	grant, err := source.Access(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.Token != ownerAccess {
+		t.Fatal("the owner's new login was not adopted")
+	}
+}
+
+func TestCodexPersistRepairsAfterFallbackExpiry(t *testing.T) {
+	previous := codexPersistRetry
+	codexPersistRetry = time.Millisecond
+	t.Cleanup(func() { codexPersistRetry = previous })
+	directory := t.TempDir()
+	path := filepath.Join(directory, "auth.json")
+	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+	var calls atomic.Int32
+	first := true
+	respond := tokenResponseBody(t, codexTestAccount, time.Second) //nolint:bodyclose // The code under test closes the response.
+	fakeCodexTokenService(t, func(request *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		if first {
+			first = false
+			if err := os.Chmod(directory, 0o500); err != nil { // #nosec G302 -- a directory needs owner read and execute.
+				return nil, err
+			}
+		}
+		return respond(request)
+	})
+	t.Cleanup(func() { _ = os.Chmod(directory, 0o700) }) // #nosec G302 -- restore a directory.
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.Access(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(directory, 0o700); err != nil { // #nosec G302 -- restore a directory.
+		t.Fatal(err)
+	}
+	if err = os.RemoveAll(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if _, err = source.Access(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("refresh calls = %d, want the repair exchange", calls.Load())
 	}
 }
 
