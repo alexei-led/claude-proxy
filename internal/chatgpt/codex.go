@@ -32,12 +32,18 @@ const (
 	contentTypeHeader   = "Content-Type"
 	jsonMediaType       = "application/json"
 	refreshTokenField   = "refresh_token"
+	refreshField        = "refresh"
 	chatgptAuthMode     = "chatgpt"
 )
 
-// codexTokenEndpoint is a variable so tests can substitute a local token service.
+// codexTokenEndpoint and codexRotationWait are variables so tests can substitute
+// a local token service and shorten the wait for an owner's pending commit.
+//
 // #nosec G101 -- public OAuth token endpoint, not a credential.
-var codexTokenEndpoint = "https://auth.openai.com/oauth/token"
+var (
+	codexTokenEndpoint = "https://auth.openai.com/oauth/token"
+	codexRotationWait  = 2 * time.Second
+)
 
 // ErrCodexCredentials means the reused Codex CLI or Pi credential needs sign-in.
 var ErrCodexCredentials = errors.New("codex credential unavailable: run pi or codex to refresh")
@@ -88,6 +94,12 @@ type CodexSource struct {
 	client     *http.Client
 	mu         sync.Mutex
 	retryAfter time.Time
+	// spent is a refresh token whose exchange failed definitively; it must not
+	// be replayed. fallback holds a rotated grant the store could not take.
+	spent       string
+	spentErr    error
+	fallback    *codexCredential
+	fallbackFor string
 }
 
 // NewCodexSource validates the selected credential without contacting OpenAI.
@@ -161,9 +173,12 @@ func readCodexCredential(path, selection string) (codexCredential, error) {
 	return codexCredential{}, last
 }
 
+// renew runs with CodexSource.mu held.
 func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (codexCredential, error) {
-	now := time.Now()
-	if now.Before(s.retryAfter) {
+	if cached, ok, cachedErr := s.cached(credential); ok {
+		return cached, cachedErr
+	}
+	if now := time.Now(); now.Before(s.retryAfter) {
 		if now.Before(credential.expires) {
 			return credential, nil
 		}
@@ -177,13 +192,21 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		}
 		return codexCredential{}, err
 	}
-	defer unlock()
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
 	credential, err = s.current()
 	if err != nil {
 		return codexCredential{}, err
 	}
 	if !credential.due(time.Now()) {
 		return credential, nil
+	}
+	if cached, ok, cachedErr := s.cached(credential); ok {
+		return cached, cachedErr
 	}
 	// A caller that has already gone away must not start another exchange.
 	if err = ctx.Err(); err != nil {
@@ -196,19 +219,25 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		}
 		return codexCredential{}, ErrCodexCredentials
 	}
-	tokens, err := s.exchange(ctx, credential.refresh)
+	spent := credential.refresh
+	tokens, err := s.exchange(ctx, spent)
 	if err != nil {
 		if errors.Is(err, ErrCodexCredentials) {
-			// The owning tool may have rotated the grant before our exchange.
-			if rotated, ok := s.rotated(credential.refresh); ok {
+			s.spent, s.spentErr = spent, err
+			// The owning tool commits its own exchange under this same lock;
+			// release it and wait briefly for that pending commit.
+			locked = false
+			unlock()
+			if rotated, ok := s.awaitRotation(ctx, spent); ok {
+				s.forgetSpent()
 				return rotated, nil
 			}
 		}
 		if errors.Is(err, ErrCodexUnavailable) {
 			s.retryAfter = time.Now().Add(codexRefreshRetry)
-			if time.Now().Before(credential.expires) {
-				return credential, nil
-			}
+		}
+		if time.Now().Before(credential.expires) {
+			return credential, nil
 		}
 		return codexCredential{}, err
 	}
@@ -216,25 +245,72 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 	if err != nil || account == "" {
 		return codexCredential{}, ErrCodexCredentials
 	}
-	// The token response is authoritative: adopt its account and persist it
-	// before returning, so a rotated grant is never left only in memory.
-	credential.access = tokens.access
-	credential.refresh = tokens.refresh
-	credential.account = account
-	credential.expires = tokens.expires
-	if err = s.persist(credential, tokens.id); err != nil {
-		return codexCredential{}, err
+	// The token response is authoritative: adopt its account and persist it.
+	rotated := credential
+	rotated.access = tokens.access
+	rotated.refresh = tokens.refresh
+	rotated.account = account
+	rotated.expires = tokens.expires
+	if err = s.persist(rotated, tokens.id); err != nil {
+		// The store cannot take the rotated grant; keep it in memory so the
+		// account keeps working until the process or the grant ends.
+		s.fallback, s.fallbackFor = &rotated, spent
+		s.spent, s.spentErr = spent, ErrCodexCredentials
+		return rotated, nil
 	}
-	return credential, nil
+	s.forgetSpent()
+	return rotated, nil
 }
 
-// rotated reports a grant another process persisted after we read ours.
-func (s *CodexSource) rotated(spent string) (codexCredential, bool) {
-	credential, err := s.current()
-	if err != nil || credential.refresh == spent || !time.Now().Before(credential.expires) {
-		return codexCredential{}, false
+// cached reports an in-memory grant for the file state just read: either a
+// rotated grant the store could not take, or the token whose exchange is spent.
+func (s *CodexSource) cached(credential codexCredential) (codexCredential, bool, error) {
+	now := time.Now()
+	if s.fallback != nil {
+		if s.fallbackFor == credential.refresh && now.Before(s.fallback.expires) {
+			return *s.fallback, true, nil
+		}
+		s.fallback, s.fallbackFor = nil, ""
 	}
-	return credential, true
+	if s.spent == "" {
+		return codexCredential{}, false, nil
+	}
+	if s.spent != credential.refresh {
+		s.forgetSpent()
+		return codexCredential{}, false, nil
+	}
+	if now.Before(credential.expires) {
+		return credential, true, nil
+	}
+	if s.spentErr == nil {
+		return codexCredential{}, true, ErrCodexCredentials
+	}
+	return codexCredential{}, true, s.spentErr
+}
+
+func (s *CodexSource) forgetSpent() {
+	s.spent, s.spentErr = "", nil
+}
+
+// awaitRotation waits for the owning tool to persist a replacement grant after
+// our exchange of the same refresh token failed.
+func (s *CodexSource) awaitRotation(ctx context.Context, spent string) (codexCredential, bool) {
+	deadline := time.Now().Add(codexRotationWait)
+	for {
+		credential, err := s.current()
+		if err == nil && credential.refresh != spent && time.Now().Before(credential.expires) {
+			s.fallback, s.fallbackFor = nil, ""
+			return credential, true
+		}
+		if !time.Now().Before(deadline) {
+			return codexCredential{}, false
+		}
+		select {
+		case <-ctx.Done():
+			return codexCredential{}, false
+		case <-time.After(codexLockPoll):
+		}
+	}
 }
 
 func (s *CodexSource) exchange(ctx context.Context, refresh string) (codexTokens, error) {
@@ -342,7 +418,7 @@ func (s *CodexSource) updateDocument(document map[string]json.RawMessage, creden
 			return ErrCodexCredentials
 		}
 		entry["access"] = encodeJSON(credential.access)
-		entry["refresh"] = encodeJSON(credential.refresh)
+		entry[refreshField] = encodeJSON(credential.refresh)
 		entry["expires"] = encodeJSON(credential.expires.UnixMilli())
 		entry["accountId"] = encodeJSON(credential.account)
 		encoded, err := json.Marshal(entry)

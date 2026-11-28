@@ -1,6 +1,7 @@
 package chatgpt
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -29,7 +30,11 @@ const (
 	authModeField      = "auth_mode"
 	tokensField        = "tokens"
 	accessTokenField   = "access_token"
+	accessField        = "access"
+	apiKeyType         = "api_key"
 	issuerField        = "issuer"
+	keepKey            = "keep-me"
+	otherEntry         = "other"
 	typeField          = "type"
 )
 
@@ -55,10 +60,10 @@ func piStoreWith(t *testing.T, path, access, refresh string, expires time.Time) 
 	t.Helper()
 	document := map[string]any{
 		piSelection: map[string]any{
-			typeField: oauthType, "access": access, "refresh": refresh,
+			typeField: oauthType, accessField: access, refreshField: refresh,
 			"expires": expires.UnixMilli(), "accountId": codexTestAccount,
 		},
-		"other": map[string]any{typeField: "api_key", "key": "keep-me"},
+		otherEntry: map[string]any{typeField: apiKeyType, "key": keepKey},
 	}
 	writeDocument(t, path, document)
 }
@@ -218,8 +223,8 @@ func TestCodexRefreshPersistsRotatedGrant(t *testing.T) {
 			Type string `json:"type"`
 			Key  string `json:"key"`
 		}
-		if err = json.Unmarshal(document["other"], &other); err != nil || other.Type != "api_key" || other.Key != "keep-me" {
-			t.Fatalf("unrelated Pi entry changed: %s", document["other"])
+		if err = json.Unmarshal(document[otherEntry], &other); err != nil || other.Type != apiKeyType || other.Key != keepKey {
+			t.Fatalf("unrelated Pi entry changed: %s", document[otherEntry])
 		}
 		if info, statErr := os.Stat(path); statErr != nil || info.Mode().Perm() != 0o600 {
 			t.Fatal("rewritten credential is not private")
@@ -286,7 +291,15 @@ func TestCodexRefreshSharesOneRotation(t *testing.T) {
 	}
 }
 
+func shortRotationWait(t *testing.T) {
+	t.Helper()
+	previous := codexRotationWait
+	codexRotationWait = 20 * time.Millisecond
+	t.Cleanup(func() { codexRotationWait = previous })
+}
+
 func TestCodexRefreshFailures(t *testing.T) {
+	shortRotationWait(t)
 	cases := []struct {
 		name    string
 		status  int
@@ -294,9 +307,9 @@ func TestCodexRefreshFailures(t *testing.T) {
 		expires time.Duration
 		want    error
 	}{
-		{"rejected grant", http.StatusBadRequest, `{"error":"invalid_grant"}`, time.Minute, ErrCodexCredentials},
+		{"rejected grant", http.StatusBadRequest, `{"error":"invalid_grant"}`, -time.Minute, ErrCodexCredentials},
 		{"throttled after expiry", http.StatusTooManyRequests, `{}`, -time.Minute, ErrCodexUnavailable},
-		{"missing fields", http.StatusOK, `{"access_token":"short"}`, time.Minute, ErrCodexCredentials},
+		{"missing fields", http.StatusOK, `{"access_token":"short"}`, -time.Minute, ErrCodexCredentials},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,6 +338,34 @@ func TestCodexRefreshFailures(t *testing.T) {
 			}
 		})
 	}
+	t.Run("rejected grant serves valid token", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.json")
+		selection := piSelection
+		access := codexJWT(t, codexTestAccount, time.Now().Add(time.Minute))
+		piStore(t, path, access, time.Now().Add(time.Minute))
+		before := readFile(t, path)
+		fakeCodexTokenService(t, func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{contentTypeHeader: {jsonMediaType}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`)),
+			}, nil
+		})
+		source, err := NewCodexSource(path, selection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grant, err := source.Access(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if grant.Token != access {
+			t.Fatal("the still-valid token was not served")
+		}
+		if string(readFile(t, path)) != string(before) {
+			t.Fatal("failed refresh changed the credential")
+		}
+	})
 	t.Run("different account is persisted", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "auth.json")
 		selection := piSelection
@@ -415,7 +456,7 @@ func TestCodexSourceRejectsUnsafeStores(t *testing.T) {
 			return map[string]any{authModeField: chatgptAuthMode, tokensField: map[string]any{accessTokenField: codexJWT(t, codexTestAccount, time.Now().Add(time.Hour)), refreshTokenField: codexTestRefresh}}
 		}},
 		{"incomplete pi entry", piSelection, func(t *testing.T) map[string]any {
-			return map[string]any{piSelection: map[string]any{typeField: oauthType, "access": codexJWT(t, codexTestAccount, time.Now().Add(time.Hour))}}
+			return map[string]any{piSelection: map[string]any{typeField: oauthType, accessField: codexJWT(t, codexTestAccount, time.Now().Add(time.Hour))}}
 		}},
 		{"api key login", "", func(*testing.T) map[string]any {
 			return map[string]any{authModeField: "apikey"}
@@ -579,9 +620,11 @@ func TestCodexRefreshReusesConcurrentRotation(t *testing.T) {
 }
 
 func TestCodexRefreshTransportClassification(t *testing.T) {
+	shortRotationWait(t)
 	t.Run("lost reply after connect", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "auth.json")
-		piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+		expires := time.Now().Add(-time.Minute)
+		piStore(t, path, codexJWT(t, codexTestAccount, expires), expires)
 		previousClient, previousURL := client, codexTokenEndpoint
 		client = &http.Client{Timeout: 3 * time.Second}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -725,33 +768,157 @@ func TestCodexUnwritableDirectory(t *testing.T) {
 func TestCodexPersistRejectsNullDocument(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auth.json")
 	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Hour)), time.Now().Add(time.Hour))
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]json.RawMessage
+	if err = json.Unmarshal(readFile(t, path), &document); err != nil {
+		t.Fatal(err)
+	}
+	document[selection] = json.RawMessage("null")
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credential := codexCredential{
+		access: accessField, refresh: refreshField, account: codexTestAccount,
+		expires: time.Now().Add(time.Hour), format: piAuthFormat,
+	}
+	if err = source.persist(credential, ""); !errors.Is(err, ErrCodexCredentials) {
+		t.Fatalf("error = %v, want ErrCodexCredentials", err)
+	}
+}
+
+func TestCodexRefreshWaitsForOwnerCommit(t *testing.T) {
+	previousWait := codexRotationWait
+	codexRotationWait = time.Second
+	t.Cleanup(func() { codexRotationWait = previousWait })
+	path := filepath.Join(t.TempDir(), "auth.json")
+	selection := piSelection
 	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
-	respond := tokenResponseBody(t, codexTestAccount, time.Hour) //nolint:bodyclose // The code under test closes the response.
-	fakeCodexTokenService(t, func(request *http.Request) (*http.Response, error) {
-		raw, err := os.ReadFile(path) // #nosec G304 -- a test fixture path.
-		if err != nil {
-			t.Fatal(err)
-		}
-		var document map[string]json.RawMessage
-		if err = json.Unmarshal(raw, &document); err != nil {
-			t.Fatal(err)
-		}
-		document[selection] = json.RawMessage("null")
-		encoded, err := json.Marshal(document)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(path, encoded, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return respond(request)
+	peerAccess := codexJWT(t, codexTestAccount, time.Now().Add(time.Hour))
+	peerDocument, err := json.Marshal(map[string]any{
+		piSelection: map[string]any{
+			typeField: oauthType, accessField: peerAccess, refreshField: "refresh-peer",
+			"expires": time.Now().Add(time.Hour).UnixMilli(), "accountId": codexTestAccount,
+		},
+		otherEntry: map[string]any{typeField: apiKeyType, "key": keepKey},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := make(chan error, 1)
+	fakeCodexTokenService(t, func(*http.Request) (*http.Response, error) {
+		go func() {
+			release, lockErr := lockPiCredential(context.Background(), path, 3*time.Second)
+			if lockErr != nil {
+				written <- lockErr
+				return
+			}
+			defer release()
+			written <- os.WriteFile(path, peerDocument, 0o600)
+		}()
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{contentTypeHeader: {jsonMediaType}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`)),
+		}, nil
 	})
 	source, err := NewCodexSource(path, selection)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = source.Access(t.Context()); !errors.Is(err, ErrCodexCredentials) {
-		t.Fatalf("error = %v, want ErrCodexCredentials", err)
+	grant, err := source.Access(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writeErr := <-written; writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if grant.Token != peerAccess {
+		t.Fatal("the owner's committed grant was not adopted")
+	}
+}
+
+func TestCodexRefreshDoesNotReplayLostToken(t *testing.T) {
+	shortRotationWait(t)
+	path := filepath.Join(t.TempDir(), "auth.json")
+	access := codexJWT(t, codexTestAccount, time.Now().Add(time.Minute))
+	piStore(t, path, access, time.Now().Add(time.Minute))
+	var calls atomic.Int32
+	previousClient, previousURL := client, codexTokenEndpoint
+	client = &http.Client{Timeout: 3 * time.Second}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		if hijacker, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hijacker.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	codexTokenEndpoint = server.URL
+	t.Cleanup(func() {
+		server.Close()
+		client, codexTokenEndpoint = previousClient, previousURL
+	})
+	source, err := NewCodexSource(path, piSelection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		grant, accessErr := source.Access(t.Context())
+		if accessErr != nil {
+			t.Fatal(accessErr)
+		}
+		if grant.Token != access {
+			t.Fatal("the still-valid token was not served")
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("refresh calls = %d, want one within the spent-token cooldown", calls.Load())
+	}
+}
+
+func TestCodexPersistFailureKeepsRotatedGrant(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "auth.json")
+	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+	var calls atomic.Int32
+	respond := tokenResponseBody(t, codexTestAccount, time.Hour) //nolint:bodyclose // The code under test closes the response.
+	fakeCodexTokenService(t, func(request *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		if err := os.Chmod(directory, 0o500); err != nil { // #nosec G302 -- a directory needs owner read and execute.
+			return nil, err
+		}
+		return respond(request)
+	})
+	t.Cleanup(func() { _ = os.Chmod(directory, 0o700) }) // #nosec G302 -- restore a directory.
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := source.Access(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Token == "" {
+		t.Fatal("missing rotated access token")
+	}
+	second, err := source.Access(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Token != first.Token {
+		t.Fatal("the in-memory rotated grant was not served")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("refresh calls = %d", calls.Load())
 	}
 }
 
