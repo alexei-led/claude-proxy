@@ -308,6 +308,7 @@ func TestCodexRefreshFailures(t *testing.T) {
 		want    error
 	}{
 		{"rejected grant", http.StatusBadRequest, `{"error":"invalid_grant"}`, -time.Minute, ErrCodexCredentials},
+		{"request timeout after expiry", http.StatusRequestTimeout, `{}`, -time.Minute, ErrCodexUnavailable},
 		{"throttled after expiry", http.StatusTooManyRequests, `{}`, -time.Minute, ErrCodexUnavailable},
 		{"missing fields", http.StatusOK, `{"access_token":"short"}`, -time.Minute, ErrCodexCredentials},
 	}
@@ -881,6 +882,61 @@ func TestCodexRefreshDoesNotReplayLostToken(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("refresh calls = %d, want one within the spent-token cooldown", calls.Load())
+	}
+}
+
+func TestCodexPersistRetriesAfterStoreRecovers(t *testing.T) {
+	previous := codexPersistRetry
+	codexPersistRetry = time.Millisecond
+	t.Cleanup(func() { codexPersistRetry = previous })
+	directory := t.TempDir()
+	path := filepath.Join(directory, "auth.json")
+	selection := piSelection
+	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
+	var calls atomic.Int32
+	respond := tokenResponseBody(t, codexTestAccount, time.Hour) //nolint:bodyclose // The code under test closes the response.
+	fakeCodexTokenService(t, func(request *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		if err := os.Chmod(directory, 0o500); err != nil { // #nosec G302 -- a directory needs owner read and execute.
+			return nil, err
+		}
+		return respond(request)
+	})
+	t.Cleanup(func() { _ = os.Chmod(directory, 0o700) }) // #nosec G302 -- restore a directory.
+	source, err := NewCodexSource(path, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := source.Access(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(directory, 0o700); err != nil { // #nosec G302 -- restore a directory.
+		t.Fatal(err)
+	}
+	// The failed write also left the owner's lock directory behind.
+	if err = os.RemoveAll(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * codexPersistRetry)
+	second, err := source.Access(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Token != first.Token {
+		t.Fatalf("token = %q, want the rotated grant", second.Token)
+	}
+	var entry struct {
+		Refresh string `json:"refresh"`
+	}
+	if err = json.Unmarshal(readDocument(t, path)[selection], &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Refresh != codexTestRefreshNew {
+		t.Fatalf("persisted refresh = %q", entry.Refresh)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("refresh calls = %d", calls.Load())
 	}
 }
 

@@ -284,6 +284,6 @@ On 2026-11-28, the feature branch was exercised on macOS ARM64 with Claude Code 
 - A visible agterm session (`codex-proxy-live`) ran the same `claude-proxy run` command and printed `AGTERM`; the completed output remains in the session.
 - A temporary router profile (`provider codex-gpt`) reported `routing on` for the tier model. `lowthink` moved a session started on `gpt-6.2-sol-router` to `gpt-6.2-sol`; broker stats show the routed request on `codex-work`.
 - The Anthropic subscription was not called: the account had reached its monthly limit. Only GPT routes were exercised.
-- Refresh and write-back were not exercised against a live grant. Unit tests cover rotation, lock reuse, a read-only or unwritable store, a store that rejects the write, an unavailable token service, a grant rotated by another process, a lost reply, a response without a new refresh token, legacy and issuer-checked logins, and Pi lock replacement with a fake token service.
+- Refresh and write-back were not exercised against a live grant. Unit tests cover rotation, lock reuse, a read-only or unwritable store, a write that is rejected and later repaired, an unavailable token service, a grant rotated by another process, a lost reply, a response without a new refresh token, legacy and issuer-checked logins, and Pi lock replacement with a fake token service.
 
 The temporary router profile was removed after the run. No saved credential was rewritten or copied.

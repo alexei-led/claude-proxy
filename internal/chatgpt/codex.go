@@ -25,6 +25,7 @@ const (
 	codexClientID       = "app_EMoamEEZ73f0CkXaXp7hrann" // #nosec G101 -- public OAuth client identifier.
 	codexRefreshSkew    = 5 * time.Minute
 	codexRefreshRetry   = 15 * time.Second
+	codexRepairLockWait = 250 * time.Millisecond
 	codexRequestTimeout = 30 * time.Second
 	credentialReadTries = 3
 	credentialReadPoll  = 10 * time.Millisecond
@@ -43,6 +44,7 @@ const (
 var (
 	codexTokenEndpoint = "https://auth.openai.com/oauth/token"
 	codexRotationWait  = 2 * time.Second
+	codexPersistRetry  = 15 * time.Second
 )
 
 // ErrCodexCredentials means the reused Codex CLI or Pi credential needs sign-in.
@@ -96,10 +98,12 @@ type CodexSource struct {
 	retryAfter time.Time
 	// spent is a refresh token whose exchange failed definitively; it must not
 	// be replayed. fallback holds a rotated grant the store could not take.
-	spent       string
-	spentErr    error
-	fallback    *codexCredential
-	fallbackFor string
+	spent        string
+	spentErr     error
+	fallback     *codexCredential
+	fallbackFor  string
+	fallbackID   string
+	persistAfter time.Time
 }
 
 // NewCodexSource validates the selected credential without contacting OpenAI.
@@ -175,6 +179,9 @@ func readCodexCredential(path, selection string) (codexCredential, error) {
 
 // renew runs with CodexSource.mu held.
 func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (codexCredential, error) {
+	if repaired, ok := s.retryPersist(ctx, credential); ok {
+		return repaired, nil
+	}
 	if cached, ok, cachedErr := s.cached(credential); ok {
 		return cached, cachedErr
 	}
@@ -184,7 +191,7 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		}
 		return codexCredential{}, ErrCodexUnavailable
 	}
-	unlock, err := lockCredential(ctx, s.file, s.format)
+	unlock, err := lockCredential(ctx, s.file, s.format, codexLockWait)
 	if err != nil {
 		// An unusable or contended lock must not reject a still-valid token.
 		if errors.Is(err, ErrCodexUnavailable) && time.Now().Before(credential.expires) {
@@ -252,9 +259,10 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 	rotated.account = account
 	rotated.expires = tokens.expires
 	if err = s.persist(rotated, tokens.id); err != nil {
-		// The store cannot take the rotated grant; keep it in memory so the
-		// account keeps working until the process or the grant ends.
-		s.fallback, s.fallbackFor = &rotated, spent
+		// The store cannot take the rotated grant; keep it in memory and retry
+		// the write while it can still repair the shared login.
+		s.fallback, s.fallbackFor, s.fallbackID = &rotated, spent, tokens.id
+		s.persistAfter = time.Now().Add(codexPersistRetry)
 		s.spent, s.spentErr = spent, ErrCodexCredentials
 		return rotated, nil
 	}
@@ -266,12 +274,6 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 // rotated grant the store could not take, or the token whose exchange is spent.
 func (s *CodexSource) cached(credential codexCredential) (codexCredential, bool, error) {
 	now := time.Now()
-	if s.fallback != nil {
-		if s.fallbackFor == credential.refresh && now.Before(s.fallback.expires) {
-			return *s.fallback, true, nil
-		}
-		s.fallback, s.fallbackFor = nil, ""
-	}
 	if s.spent == "" {
 		return codexCredential{}, false, nil
 	}
@@ -290,6 +292,62 @@ func (s *CodexSource) cached(credential codexCredential) (codexCredential, bool,
 
 func (s *CodexSource) forgetSpent() {
 	s.spent, s.spentErr = "", nil
+}
+
+func (s *CodexSource) clearFallback() {
+	s.fallback, s.fallbackFor, s.fallbackID = nil, "", ""
+}
+
+// retryPersist repairs a rotated grant the store could not take once it can.
+// It runs with CodexSource.mu held.
+func (s *CodexSource) retryPersist(ctx context.Context, credential codexCredential) (codexCredential, bool) {
+	if s.fallback == nil {
+		return codexCredential{}, false
+	}
+	if s.fallbackFor != credential.refresh {
+		s.clearFallback()
+		return codexCredential{}, false
+	}
+	now := time.Now()
+	if now.Before(s.persistAfter) || !now.Before(s.fallback.expires) {
+		if now.Before(s.fallback.expires) {
+			return *s.fallback, true
+		}
+		return codexCredential{}, false
+	}
+	unlock, err := lockCredential(ctx, s.file, s.format, codexRepairLockWait)
+	if err != nil {
+		s.persistAfter = time.Now().Add(codexPersistRetry)
+		if time.Now().Before(s.fallback.expires) {
+			return *s.fallback, true
+		}
+		return codexCredential{}, false
+	}
+	defer unlock()
+	current, err := s.current()
+	if err != nil {
+		s.persistAfter = time.Now().Add(codexPersistRetry)
+		if time.Now().Before(s.fallback.expires) {
+			return *s.fallback, true
+		}
+		return codexCredential{}, false
+	}
+	if current.refresh != s.fallbackFor {
+		// The owner signed in or rotated first; its grant takes precedence.
+		s.clearFallback()
+		return codexCredential{}, false
+	}
+	if err = s.persist(*s.fallback, s.fallbackID); err != nil {
+		s.persistAfter = time.Now().Add(codexPersistRetry)
+		if time.Now().Before(s.fallback.expires) {
+			return *s.fallback, true
+		}
+		return codexCredential{}, false
+	}
+	settled := *s.fallback
+	s.clearFallback()
+	s.forgetSpent()
+	return settled, true
 }
 
 // awaitRotation waits for the owning tool to persist a replacement grant after
@@ -343,7 +401,9 @@ func (s *CodexSource) exchange(ctx context.Context, refresh string) (codexTokens
 		return codexTokens{}, ErrCodexCredentials
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+	// A 408 is sent when the server did not receive the complete request, so the
+	// grant may not have been spent; keep it retryable.
+	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return codexTokens{}, ErrCodexUnavailable
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCredentialBytes+1))

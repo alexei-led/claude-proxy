@@ -21,11 +21,11 @@ const (
 	piLockRenew = 5 * time.Second
 )
 
-func lockCredential(ctx context.Context, path string, format codexFormat) (func(), error) {
+func lockCredential(ctx context.Context, path string, format codexFormat, wait time.Duration) (func(), error) {
 	if format == piAuthFormat {
-		return lockPiCredential(ctx, path, codexLockWait)
+		return lockPiCredential(ctx, path, wait)
 	}
-	return lockCodexCredential(ctx, path, codexLockWait)
+	return lockCodexCredential(ctx, path, wait)
 }
 
 // lockPiCredential matches proper-lockfile, which Pi uses on auth.json: a
