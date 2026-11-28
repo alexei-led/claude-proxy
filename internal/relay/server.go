@@ -187,6 +187,14 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		s.servePlan(w, r, id, entry.upstream, body)
 		return
 	}
+	if entry.upstream.mode == authValarSSO {
+		session, err := readValarSession(entry.upstream.valarFile)
+		if err != nil {
+			localError(w, http.StatusUnauthorized)
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), valarSessionKey{}, session))
+	}
 	if entry.upstream.mode == authOAuth {
 		if _, valid := oauthAuthorization(r.Header); !valid {
 			localError(w, http.StatusUnauthorized)

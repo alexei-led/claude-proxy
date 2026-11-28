@@ -155,11 +155,12 @@ It removes this header before the upstream request.
 | `bearer`            | Required | `Authorization: Bearer` with the server-held key     |
 | `x_api_key`         | Required | `X-Api-Key` with the server-held key                 |
 | `none`              | None     | No credential                                        |
+| `valar_sso`         | Optional CLI config path | Current Valar CLI SSO session as a Bearer token |
 | `chatgpt_plan`      | None     | Access token obtained from the selected plan registration |
 
-OAuth routes retain the client protocol, app and organization context.
+`oauth_passthrough` routes retain the client protocol, app and organization context.
 They remove conflicting API keys, cookies and proxy credentials.
-Server-key and unauthenticated routes use this header allowlist:
+Valar SSO, server-key and unauthenticated routes use this header allowlist:
 
 - `Content-Type`
 - `Accept`
@@ -333,3 +334,33 @@ A foreground server writes no log file. A managed broker writes only its bounded
 ### ChatGPT plan upstream
 
 Set `auth.mode` to `chatgpt_plan`, supply `auth.account_dir`, and use the exact public Responses endpoint. Relative account directories resolve against the config file. The broker loads this registration on request so credential rotation is shared by active generations. See [login, catalog and verification](chatgpt-plan.md).
+
+### Direct Valar SSO for work models
+
+Use an organization with ValarCode SSO enabled and an authorized `valar` CLI on the broker machine. Sign in once as the same OS user that runs the broker:
+
+```sh
+valar login
+valar status
+valar models list
+```
+
+For a headless machine use `valar login --device`. Confirm that the status shows the intended work sign-in. Organizations without SSO enabled may receive a coding key from login. The `valar_sso` route requires a sign-in credential. An existing inference key continues to work with `bearer`.
+
+In a mixed Claude Code profile replace the `valar` upstream with this entry, keeping the model-to-upstream mappings and any company gateway for Claude as configured:
+
+```json
+{
+  "valar": {
+    "messages_url": "https://api.valarhq.ai/v1/messages",
+    "auth": {"mode": "valar_sso"},
+    "retry": {"max_attempts": 3}
+  }
+}
+```
+
+The broker connects directly to Valar. It reads the CLI's private `~/.valar/config.json` for each new request, sends the current sign-in as a Bearer token and sets `X-Valar-Harness: claude`. A valid stored client ID supplies an optional attribution header. The incoming Claude authorization and client-supplied Valar headers are discarded. Valar determines model access and billing from the signed-in account and organization routing. Select a model available for that account and check a real turn in Valar's request history.
+
+If the session expires or is revoked, run `valar login` again. Active brokers pick up the replacement on the next request. The CLI owns login and logout. The broker never stores a second copy on disk or exchanges a refresh token. This integration reads the CLI 1.1.78 file format; an incompatible credential format fails closed. To select a separate owner-private CLI configuration, set `auth.key_file` to its path. The file must be an owner-controlled regular file with mode `0600` or `0400`. A missing or locally ended sign-in returns 401; the gateway can also reject a session or a model.
+
+[ValarCode SSO](https://docs.valarhq.ai/valarcode/sso) · [Valar direct routing](https://docs.valarhq.ai/valarcode/claude-code)
