@@ -135,3 +135,24 @@ func TestPlanInterruptedStream(t *testing.T) {
 		t.Fatal("truncated stream accepted")
 	}
 }
+
+func TestPlanQuotaErrorBeforeAndAfterFirstEvent(t *testing.T) {
+	const failure = "data: " + `{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private detail"}}}` + "\n\n"
+	for _, begun := range []bool{false, true} {
+		src := failure
+		if begun {
+			src = "data: " + `{"type":"response.created","response":{"id":"r1"}}` + "\n\n" + src
+		}
+		recorder := httptest.NewRecorder()
+		w := &responseSummary{ResponseWriter: recorder}
+		if err := writePlanEvents(t.Context(), w, strings.NewReader(src), testModel, []byte(planBody), nil, true); err != nil {
+			t.Fatal(err)
+		}
+		if begun && (w.status != 200 || !strings.Contains(recorder.Body.String(), "event: error")) || !begun && w.status != 429 {
+			t.Errorf("unexpected failure: %d %s", w.status, recorder.Body.String())
+		}
+		if strings.Contains(recorder.Body.String(), "private detail") || !strings.Contains(recorder.Body.String(), "rate_limit_error") {
+			t.Fatal("quota error missing or unredacted")
+		}
+	}
+}

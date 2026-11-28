@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -92,7 +93,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, ro
 	}
 }
 
-func planError(w *responseSummary, status int) {
+func planErrorBody(status int) []byte {
 	kind := "api_error"
 	if status == http.StatusTooManyRequests {
 		kind = "rate_limit_error"
@@ -100,9 +101,13 @@ func planError(w *responseSummary, status int) {
 	if status == http.StatusUnauthorized {
 		kind = "authentication_error"
 	}
+	out, _ := json.Marshal(map[string]any{"type": eventError, eventError: map[string]string{"type": kind, "message": "ChatGPT plan request failed."}})
+	return out
+}
+func planError(w *responseSummary, status int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"type": eventError, eventError: map[string]string{"type": kind, "message": "ChatGPT plan request failed."}})
+	_, _ = w.Write(planErrorBody(status))
 }
 
 func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, model string, original, converted []byte, stream bool) error {
@@ -132,7 +137,7 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 			return errors.New("invalid Responses event")
 		}
 		if header.Type == "response.failed" || header.Type == eventError {
-			return errors.New("ChatGPT generation failed")
+			return writePlanFailure(w, event)
 		}
 		done := header.Type == "response.completed" || header.Type == "response.incomplete"
 		reg := builtin.Registry()
@@ -168,4 +173,39 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 		return err
 	}
 	return io.ErrUnexpectedEOF
+}
+
+func writePlanFailure(w *responseSummary, event []byte) error {
+	type detail struct {
+		Code string `json:"code"`
+	}
+	var failure struct {
+		Code     string `json:"code"`
+		Error    detail `json:"error"`
+		Response struct {
+			Error detail `json:"error"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(event, &failure); err != nil {
+		return err
+	}
+	status := http.StatusBadGateway
+	for _, code := range []string{failure.Code, failure.Error.Code, failure.Response.Error.Code} {
+		switch code {
+		case "rate_limit_exceeded", "subscription_sharing_usage_limit_exceeded":
+			status = http.StatusTooManyRequests
+		case "invalid_prompt", "invalid_request_error":
+			status = http.StatusBadRequest
+		}
+	}
+	if w.status == 0 {
+		planError(w, status)
+		return nil
+	}
+	// The HTTP response already started. Surface one terminal Anthropic error
+	// event, retaining the upstream failure classification in the usage tap.
+	if _, err := fmt.Fprintf(w, "event: error\ndata: %s\n\n", planErrorBody(status)); err != nil {
+		return err
+	}
+	return w.FlushError()
 }

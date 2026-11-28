@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 )
 
@@ -31,7 +32,7 @@ func Login(ctx context.Context, dir string, out io.Writer) error {
 	var selected registration
 	err := locked(ctx, dir, func(s *registration) error {
 		if s.Host == "" {
-			s.Host = rand.Text()
+			s.Host = uuid.New().URN()
 			if err := save(dir, s); err != nil {
 				return err
 			}

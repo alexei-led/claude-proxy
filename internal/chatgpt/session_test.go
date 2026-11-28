@@ -19,6 +19,7 @@ import (
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
+	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 )
 
@@ -121,7 +122,11 @@ func TestLoginAndPlanPermission(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := auth.Query()
-			if p.Get(clientIDField) != initialClient || p.Get("ext_agent_host_id") == "" || p.Get("code_challenge_method") != "S256" {
+			hostID, parseErr := uuid.Parse(p.Get("ext_agent_host_id"))
+			if parseErr != nil || hostID.Version() != 4 || hostID.URN() != p.Get("ext_agent_host_id") {
+				t.Fatal("invalid host registration URI")
+			}
+			if p.Get(clientIDField) != initialClient || p.Get("code_challenge_method") != "S256" {
 				t.Fatal("invalid authorization request")
 			}
 			params <- p
