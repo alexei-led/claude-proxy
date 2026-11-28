@@ -20,36 +20,65 @@ import (
 
 const planBody = `{"model":"exact-model","max_tokens":512,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_read","name":"Read","input":{"file":"go.mod"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_read","content":"module example"}]}]}`
 
-func TestPlanRoute(t *testing.T) {
+func planRegistration(t *testing.T, access string) string {
+	t.Helper()
 	dir := t.TempDir()
 	// #nosec G302 -- a private directory needs owner traversal.
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(map[string]any{"Access": "dummy-plan", "Client": "oaiapp_test", "Subject": "subject", "Expires": time.Now().Add(time.Hour)})
+	data, err := json.Marshal(map[string]any{"Access": access, "Client": "oaiapp_test", "Subject": "subject", "Expires": time.Now().Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(filepath.Join(dir, "registration.json"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	return dir
+}
+
+func TestPlanRoute(t *testing.T) {
+	personal := planRegistration(t, "dummy-plan")
+	work := planRegistration(t, "dummy-work")
 	path := configFixture(t, func(s string) string {
-		return strings.NewReplacer("http://127.0.0.1:12345/native/messages", planEndpoint, oauthFragment, `"mode":"chatgpt_plan","account_dir":"`+dir+`"`).Replace(s)
+		return strings.NewReplacer(
+			`"upstreams":{`, `"upstreams":{"work":{"messages_url":"`+planEndpoint+`","auth":{"mode":"chatgpt_plan","account_dir":"`+work+`"}},`,
+			`"models":{`, `"models":{"work/gpt":{"upstream":"work","upstream_model":"exact-model"},"personal/gpt":{"upstream":"native","upstream_model":"exact-model"},`,
+			"http://127.0.0.1:12345/native/messages", planEndpoint,
+			oauthFragment, `"mode":"chatgpt_plan","account_dir":"`+personal+`"`).Replace(s)
 	})
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := newTestRelay(t, cfg)
+	catalogReply := httptest.NewRecorder()
+	srv.ServeHTTP(catalogReply, request(http.MethodGet, modelsPath, ""))
+	for _, id := range []string{"work/gpt", "personal/gpt", testModel} {
+		if catalogReply.Code != http.StatusOK || !strings.Contains(catalogReply.Body.String(), `"id":"`+id+`"`) {
+			t.Fatalf("missing catalog entry %s: %s", id, catalogReply.Body.String())
+		}
+	}
 	started, canceled := make(chan struct{}), make(chan struct{})
 	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		if r.URL.RequestURI() != "/v1/responses" || r.Header.Get("Authorization") != "Bearer dummy-plan" || r.Header.Get(localKeyHeader) != "" || r.Header.Get("X-Api-Key") != "" {
+		if r.URL.RequestURI() != "/v1/responses" || r.Header.Get(localKeyHeader) != "" || r.Header.Get("X-Api-Key") != "" {
 			t.Error("wrong upstream request or credentials")
 		}
 		body, e := io.ReadAll(r.Body)
 		if e != nil {
 			t.Error(e)
+			return
+		}
+		wantAuth := "Bearer dummy-plan"
+		if strings.Contains(string(body), "work-agent") {
+			wantAuth = "Bearer dummy-work"
+		}
+		if r.Header.Get("Authorization") != wantAuth || !strings.Contains(string(body), `"model":"exact-model"`) {
+			t.Error("request used wrong subscription or upstream model")
+		}
+		if strings.Contains(string(body), "work-agent-quota") {
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		if strings.Contains(string(body), "cancel-this-agent") {
@@ -79,6 +108,15 @@ func TestPlanRoute(t *testing.T) {
 		return d.DialContext(ctx, network, fake.Listener.Addr().String())
 	}
 	t.Cleanup(srv.transport.CloseIdleConnections)
+	t.Run("work quota stays on work", func(t *testing.T) {
+		t.Parallel()
+		req := strings.NewReplacer(testModel, "work/gpt", "module example", "work-agent-quota").Replace(planBody)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, request(http.MethodPost, messagesPath, req))
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("work quota status = %d", w.Code)
+		}
+	})
 	t.Run("cancel agent", func(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -107,7 +145,13 @@ func TestPlanRoute(t *testing.T) {
 	for i := range 4 {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			t.Parallel()
+			alias := "personal/gpt"
 			body := planBody
+			if i >= 2 {
+				alias = "work/gpt"
+				body = strings.Replace(body, "module example", "work-agent", 1)
+			}
+			body = strings.Replace(body, testModel, alias, 1)
 			want := "done"
 			if i%2 == 0 {
 				body = strings.Replace(body, "{", `{"stream":true,`, 1)
@@ -117,7 +161,7 @@ func TestPlanRoute(t *testing.T) {
 			req.Header.Set("X-Api-Key", "unused-client-key")
 			w := httptest.NewRecorder()
 			srv.ServeHTTP(w, req)
-			if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
+			if w.Code != 200 || !strings.Contains(w.Body.String(), want) || !strings.Contains(w.Body.String(), `"model":"`+alias+`"`) {
 				t.Errorf("status=%d body=%s", w.Code, w.Body.String())
 			}
 		})
@@ -133,7 +177,7 @@ func TestPlanRejectsDifferentDestination(t *testing.T) {
 }
 func TestPlanInterruptedStream(t *testing.T) {
 	w := &responseSummary{ResponseWriter: httptest.NewRecorder()}
-	err := writePlanEvents(t.Context(), w, strings.NewReader("data: {\"type\":\"response.created\"}\n\n"), testModel, []byte(planBody), nil, true)
+	err := writePlanEvents(t.Context(), w, strings.NewReader("data: {\"type\":\"response.created\"}\n\n"), testModel, []byte(planBody), nil, true, planScopedPrefix+"one:")
 	if err == nil {
 		t.Fatal("truncated stream accepted")
 	}
@@ -148,7 +192,7 @@ func TestPlanQuotaErrorBeforeAndAfterFirstEvent(t *testing.T) {
 		}
 		recorder := httptest.NewRecorder()
 		w := &responseSummary{ResponseWriter: recorder}
-		if err := writePlanEvents(t.Context(), w, strings.NewReader(src), testModel, []byte(planBody), nil, true); err != nil {
+		if err := writePlanEvents(t.Context(), w, strings.NewReader(src), testModel, []byte(planBody), nil, true, planScopedPrefix+"one:"); err != nil {
 			t.Fatal(err)
 		}
 		if begun && (w.status != 200 || !strings.Contains(recorder.Body.String(), "event: error")) || !begun && w.status != 429 {
@@ -175,7 +219,7 @@ func TestPlanTerminalIntegrity(t *testing.T) {
 			for _, stream := range []bool{false, true} {
 				recorder := httptest.NewRecorder()
 				w := &responseSummary{ResponseWriter: recorder}
-				err := writePlanEvents(t.Context(), w, strings.NewReader(created+"data: "+tc.event+"\n\n"), testModel, []byte(planBody), nil, stream)
+				err := writePlanEvents(t.Context(), w, strings.NewReader(created+"data: "+tc.event+"\n\n"), testModel, []byte(planBody), nil, stream, planScopedPrefix+"one:")
 				if err == nil || strings.Contains(recorder.Body.String(), "message_stop") || strings.Contains(recorder.Body.String(), `"stop_reason":"tool_use"`) {
 					t.Fatalf("incomplete output acknowledged, stream=%t", stream)
 				}
@@ -198,7 +242,7 @@ func TestPlanToolArgumentsIsolatedAcrossAgents(t *testing.T) {
 			}, "\n\n") + "\n\n")
 			out := httptest.NewRecorder()
 			w := &responseSummary{ResponseWriter: out}
-			if err := writePlanEvents(t.Context(), w, src, testModel, []byte(planBody), nil, true); err != nil {
+			if err := writePlanEvents(t.Context(), w, src, testModel, []byte(planBody), nil, true, planScopedPrefix+"one:"); err != nil {
 				t.Fatal(err)
 			}
 			var arguments strings.Builder

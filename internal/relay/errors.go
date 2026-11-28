@@ -10,21 +10,24 @@ import (
 // request while passing the response through unchanged.
 type responseSummary struct {
 	http.ResponseWriter
-	start        time.Time
-	status       int
-	bytes        int
-	requestBytes int
-	category     string // set only for responses the relay generated itself
-	model        string
-	upstream     string
-	retries      int
-	retryReasons []string
-	forwarded    bool          // the request was handed to the upstream proxy
-	ttfb         time.Duration // until upstream response headers reached the client
-	requestID    string
-	headerModel  string    // reported only by the final upstream x-valar-served-model header
-	writeFailed  bool      // writing to the client failed: the client left
-	usage        *usageTap // only for forwarded Messages requests
+	start             time.Time
+	status            int
+	bytes             int
+	requestBytes      int
+	category          string // set only for responses the relay generated itself
+	model             string
+	forwardedModel    string
+	planAlias         string // nonempty when replacing the provider model in translated replies
+	planReportedModel string
+	upstream          string
+	retries           int
+	retryReasons      []string
+	forwarded         bool          // the request was handed to the upstream proxy
+	ttfb              time.Duration // until upstream response headers reached the client
+	requestID         string
+	headerModel       string    // reported only by the final upstream x-valar-served-model header
+	writeFailed       bool      // writing to the client failed: the client left
+	usage             *usageTap // only for forwarded Messages requests
 }
 
 func (w *responseSummary) Unwrap() http.ResponseWriter { return w.ResponseWriter }

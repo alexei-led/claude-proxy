@@ -50,7 +50,7 @@ func planRequest(ctx context.Context, model string, original []byte) ([]byte, er
 	return json.Marshal(fields)
 }
 
-func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, route *upstream, body []byte) {
+func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route model, body []byte) {
 	var args struct {
 		Stream   bool       `json:"stream"`
 		Messages []struct{} `json:"messages"`
@@ -59,13 +59,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, ro
 		localError(w, http.StatusBadRequest)
 		return
 	}
-	body = planInputHistory(body)
-	converted, err := planRequest(r.Context(), model, body)
-	if err != nil {
-		localError(w, http.StatusBadRequest)
-		return
-	}
-	access, err := chatgpt.Access(r.Context(), route.accountDir)
+	access, err := chatgpt.Access(r.Context(), route.upstream.accountDir)
 	if err != nil {
 		status := upstreamFailureStatus(r.Context(), err)
 		if status == http.StatusServiceUnavailable {
@@ -76,6 +70,13 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, ro
 		}
 		return
 	}
+	prefix := planScopedPrefix + access.HistoryScope + ":"
+	body = rewritePlanHistory(body, prefix)
+	converted, err := planRequest(r.Context(), route.upstreamModel, body)
+	if err != nil {
+		localError(w, http.StatusBadRequest)
+		return
+	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, planEndpoint, io.NopCloser(bytes.NewReader(converted)))
 	if err != nil {
 		localError(w, http.StatusBadGateway)
@@ -84,7 +85,10 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, ro
 	req.ContentLength = int64(len(converted))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+access)
+	req.Header.Set("Authorization", "Bearer "+access.Token)
+	if id != route.upstreamModel {
+		w.planAlias = id
+	}
 	w.forwarded = true
 	w.usage = &usageTap{}
 	resp, err := s.transport.RoundTrip(req)
@@ -113,7 +117,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, model string, ro
 		planError(w, http.StatusBadGateway)
 		return
 	}
-	if err = writePlanEvents(r.Context(), w, resp.Body, model, body, converted, args.Stream); err != nil {
+	if err = writePlanEvents(r.Context(), w, resp.Body, id, body, converted, args.Stream, prefix); err != nil {
 		if w.status == 0 {
 			planError(w, upstreamFailureStatus(r.Context(), err))
 			return
@@ -243,11 +247,11 @@ func readPlanEvent(scanner *bufio.Scanner, data *bytes.Buffer) ([]byte, error) {
 	return nil, io.ErrUnexpectedEOF
 }
 
-func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, model string, original, converted []byte, stream bool) error {
+func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, model string, original, converted []byte, stream bool, prefix string) error {
 	scanner := bufio.NewScanner(io.LimitReader(src, maxPlanStreamBytes))
 	scanner.Buffer(make([]byte, 4096), maxBodyBytes)
 	var state any
-	var history planStreamHistory
+	history := planStreamHistory{prefix: prefix, alias: w.planAlias}
 	var data bytes.Buffer
 	var created string
 	for {
@@ -294,7 +298,7 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 				if w.status == 0 {
 					w.Header().Set("Content-Type", "text/event-stream")
 				}
-				if _, err = w.Write(history.mark(chunk)); err != nil {
+				if _, err = w.Write(history.mark(chunk, w)); err != nil {
 					return err
 				}
 				if err = w.FlushError(); err != nil {
@@ -307,7 +311,7 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 				return errors.New("empty translated response")
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, err = w.Write(markPlanJSON(out))
+			_, err = w.Write(history.message(markPlanJSON(out, prefix), w))
 			return err
 		}
 		if done {
