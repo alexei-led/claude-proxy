@@ -54,6 +54,9 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 	}
 	for _, entry := range config.models {
 		route := entry.upstream
+		if route.mode == planMode {
+			continue
+		}
 		for _, target := range []*url.URL{route.messages, route.count} {
 			if target != nil {
 				server.proxies[target] = server.proxy(route, target)
@@ -176,6 +179,10 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 	}
 	if target == nil {
 		localError(w, http.StatusNotFound)
+		return
+	}
+	if entry.upstream.mode == planMode {
+		s.servePlan(w, r, id, entry.upstream, body)
 		return
 	}
 	if entry.upstream.mode == authOAuth {

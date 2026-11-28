@@ -12,7 +12,7 @@ See [verification](verification.md) for evidence and open acceptance gates.
 
 | ID  | Constraint                                                                          |
 | --- | ----------------------------------------------------------------------------------- |
-| D1  | One Go binary with standard-library production code                                 |
+| D1  | One Go binary with an embedded translator for explicit chatgpt_plan routes                                 |
 | D2  | Native Anthropic protocol on both sides, with no translation                        |
 | D3  | Independent personal/work processes, listeners and credentials                      |
 | D4  | Explicit destinations only, with no shared credential pool or account switching     |

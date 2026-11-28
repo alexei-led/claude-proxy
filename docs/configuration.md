@@ -326,3 +326,7 @@ Body attribution uses the existing bounded usage reader: at most 1 MiB for JSON 
 Provider request IDs, error types and stop reasons are logged only when they are short tokens of safe characters.
 Logs contain no bodies, secrets, arbitrary header values, secret paths or full upstream URLs.
 A foreground server writes no log file. A managed broker writes only its bounded private log.
+
+### ChatGPT plan upstream
+
+Set `auth.mode` to `chatgpt_plan`, supply `auth.account_dir`, and use the exact public Responses endpoint. Relative account directories resolve against the config file. The broker loads this registration on request so credential rotation is shared by active generations. See [login, catalog and verification](chatgpt-plan.md).

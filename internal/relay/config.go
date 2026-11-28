@@ -24,9 +24,13 @@ const (
 	DefaultRouterProvider = "model-proxy"
 )
 
+const planMode = "chatgpt_plan"
+const planEndpoint = "https://api.openai.com/v1/responses"
+
 type authConfig struct {
-	Mode    string `json:"mode"`
-	KeyFile string `json:"key_file,omitempty"`
+	AccountDir string `json:"account_dir,omitempty"`
+	Mode       string `json:"mode"`
+	KeyFile    string `json:"key_file,omitempty"`
 }
 type retryConfig struct {
 	MaxAttempts int `json:"max_attempts"`
@@ -59,11 +63,12 @@ type fileConfig struct {
 	Models          map[string]modelConfig    `json:"models"`
 }
 type upstream struct {
-	messages *url.URL
-	count    *url.URL
-	mode     string
-	key      string
-	attempts int // total tries per request; 0 or 1 means no retry
+	accountDir string
+	messages   *url.URL
+	count      *url.URL
+	mode       string
+	key        string
+	attempts   int // total tries per request; 0 or 1 means no retry
 }
 type model struct {
 	upstream    *upstream
@@ -127,7 +132,19 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, retryErr
 		}
 		route := &upstream{messages: messages, count: count, mode: entry.Auth.Mode, attempts: attempts}
+		if route.mode != planMode && entry.Auth.AccountDir != "" {
+			return nil, errors.New("account_dir requires chatgpt_plan")
+		}
 		switch route.mode {
+		case planMode:
+			if entry.MessagesURL != planEndpoint || entry.CountTokensURL != "" || entry.Auth.AccountDir == "" || entry.Auth.KeyFile != "" || attempts > 1 {
+				return nil, errors.New("chatgpt_plan requires the OpenAI Responses endpoint, account_dir and no key, count endpoint or retry")
+			}
+			route.accountDir = entry.Auth.AccountDir
+			if !filepath.IsAbs(route.accountDir) {
+				route.accountDir = filepath.Join(filepath.Dir(path), route.accountDir)
+			}
+
 		case authOAuth, authNone:
 			if entry.Auth.KeyFile != "" {
 				return nil, errors.New("auth mode forbids a key file")
@@ -320,7 +337,7 @@ func validateConfigJSON(body []byte) error {
 			}
 		}
 		auth, isAuth := entry["auth"].(map[string]any)
-		if !isAuth || !onlyFields(auth, "mode", "key_file") {
+		if !isAuth || !onlyFields(auth, "mode", "key_file", "account_dir") {
 			return errors.New("unknown authentication fields")
 		}
 	}

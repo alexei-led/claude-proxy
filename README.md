@@ -1,23 +1,20 @@
 # claude-proxy
 
-**One local endpoint for Claude Code. Multiple native model providers.**
+**One local endpoint for Claude Code. Native providers and ChatGPT plan models.**
 
-claude-proxy is a local Anthropic API passthrough proxy.
+claude-proxy is a local Anthropic Messages endpoint.
 Keep one connection while selecting models from different providers.
 Each exact model ID selects one configured upstream.
 
 ![Claude Code sends a native request through one local proxy to one selected provider.](docs/assets/overview.svg)
 
-- **Native requests and streams.** No translation, model rewriting or fallback. Optional per-upstream retry of 503/529 answers.
+- **Native requests and streams.** Native providers retain their passthrough routes. Optional per-upstream retry of 503/529 answers.
 - **Separate credentials.** Session OAuth on explicit passthrough routes. Server-held keys for other providers.
-- **Local only.** One standard-library Go binary, a loopback listener and a private local token.
+- **Local only.** One Go binary, a loopback listener and a private local token.
 
 Select models directly or use [claude-model-router](https://github.com/alexei-led/claude-router)
 with a mixed profile. The router chooses the model and effort.
-The proxy forwards the original request body and response stream.
-
-Providers must support the native Anthropic API.
-The proxy does not convert OpenAI APIs or repair incompatible conversation history.
+For a GPT route, sign in with ChatGPT and use the built-in Codex translator. See [ChatGPT plan setup](docs/chatgpt-plan.md).
 
 > **Compatibility limits:** [scoped live results](docs/verification.md#live-acceptance) cover specific client/model combinations.
 > OAuth refresh, billing and untested provider combinations remain unverified.
