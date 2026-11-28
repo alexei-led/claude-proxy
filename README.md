@@ -17,13 +17,15 @@ Use **your ChatGPT subscription for GPT and your Claude subscription for Claude*
    claude-proxy run --config "${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy/chatgpt-demo.json" -- claude --model gpt-6.2-sol
    ```
 
-The proxy uses a separate OpenAI authorization for your account. Claude Code keeps its own Anthropic login. GPT model availability depends on the selected ChatGPT account. [Complete two-subscription example](examples/chatgpt-personal.json) · [Verify plan usage](https://chatgpt.com/settings/usage)
+The proxy uses a separate OpenAI authorization for your account, or reuses an existing Codex CLI or Pi sign-in with `codex_oauth` — including for work workspaces. Claude Code keeps its own Anthropic login. GPT model availability depends on the selected ChatGPT account. [Complete two-subscription example](examples/chatgpt-personal.json) · [Credential reuse example](examples/codex-reuse.json) · [Verify plan usage](https://chatgpt.com/settings/usage)
 
 ```mermaid
 flowchart TD
     A["Claude Code sessions"] --> B["Shared claude-proxy broker"]
-    B -->|GPT model ID| C["Built-in Messages to Responses translator"]
+    B -->|"GPT model ID · chatgpt_plan"| C["Built-in Messages to Responses translator"]
+    B -->|"GPT model ID · codex_oauth"| G["Existing Codex CLI or Pi credential"]
     C --> D["OpenAI · ChatGPT plan"]
+    G --> D
     B -->|Claude model ID| E["Anthropic · Claude subscription"]
     B -->|DeepSeek model ID| F["DeepSeek · provider API key"]
 ```
@@ -48,4 +50,4 @@ For [personal and work accounts on one broker](docs/chatgpt-plan.md#personal-and
 
 [ChatGPT subscription quickstart](docs/chatgpt-plan.md) · [Native providers and mixed routing](docs/integration.md) · [Configuration reference](docs/configuration.md) · [Architecture](docs/design.md) · [Verification and live-test coverage](docs/verification.md)
 
-[Build and contribute](CONTRIBUTING.md) · [Release notes](docs/releases/v0.5.0.md) · [MIT license](LICENSE)
+[Build and contribute](CONTRIBUTING.md) · [Release notes](docs/releases/v0.6.0.md) · [MIT license](LICENSE)

@@ -102,7 +102,7 @@ func authorize(ctx context.Context, dir string, s *registration, out io.Writer) 
 		if !strings.HasPrefix(issued, "oaiapp_") || (s.Client != "" && s.Client != issued) {
 			return ErrLogin
 		}
-		t, err := exchange(ctx, url.Values{"grant_type": {"authorization_code"}, clientIDField: {issued}, "code": {p.Get("code")}, "code_verifier": {verifier}, "redirect_uri": {redirect}})
+		t, err := exchange(ctx, url.Values{grantTypeField: {"authorization_code"}, clientIDField: {issued}, "code": {p.Get("code")}, "code_verifier": {verifier}, "redirect_uri": {redirect}})
 		if err != nil {
 			return err
 		}

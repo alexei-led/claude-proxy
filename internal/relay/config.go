@@ -10,11 +10,14 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/alexei-led/claude-proxy/internal/chatgpt"
 )
 
 const (
@@ -25,12 +28,20 @@ const (
 )
 
 const planMode = "chatgpt_plan"
+const codexMode = "codex_oauth"
 const planEndpoint = "https://api.openai.com/v1/responses"
+const codexEndpointDefault = "https://chatgpt.com/backend-api/codex/responses"
+
+// codexEndpoint is a variable so tests can substitute a local upstream.
+var codexEndpoint = codexEndpointDefault
 
 type authConfig struct {
-	AccountDir string `json:"account_dir,omitempty"`
-	Mode       string `json:"mode"`
-	KeyFile    string `json:"key_file,omitempty"`
+	AccountDir     string `json:"account_dir,omitempty"`
+	Mode           string `json:"mode"`
+	KeyFile        string `json:"key_file,omitempty"`
+	CredentialFile string `json:"credential_file,omitempty"`
+	Credential     string `json:"credential,omitempty"`
+	CodexHome      string `json:"codex_home,omitempty"`
 }
 type retryConfig struct {
 	MaxAttempts int `json:"max_attempts"`
@@ -66,6 +77,7 @@ type fileConfig struct {
 type upstream struct {
 	valarFile  string
 	accountDir string
+	codex      *chatgpt.CodexSource
 	messages   *url.URL
 	count      *url.URL
 	mode       string
@@ -119,50 +131,9 @@ func LoadConfig(path string) (*Config, error) {
 		if !safeLabel(label) {
 			return nil, errors.New("invalid upstream label")
 		}
-		messages, urlErr := endpoint(entry.MessagesURL)
-		if urlErr != nil {
-			return nil, urlErr
-		}
-		var count *url.URL
-		if entry.CountTokensURL != "" {
-			count, err = endpoint(entry.CountTokensURL)
-			if err != nil {
-				return nil, err
-			}
-		}
-		attempts, retryErr := retryAttempts(entry.Retry)
-		if retryErr != nil {
-			return nil, retryErr
-		}
-		route := &upstream{messages: messages, count: count, mode: entry.Auth.Mode, attempts: attempts}
-		if route.mode != planMode && entry.Auth.AccountDir != "" {
-			return nil, errors.New("account_dir requires chatgpt_plan")
-		}
-		switch route.mode {
-		case planMode:
-			route.accountDir, err = planAccountDir(path, entry, attempts)
-			if err != nil {
-				return nil, err
-			}
-		case authValarSSO:
-			route.valarFile, err = valarConfigPath(path, entry)
-			if err != nil {
-				return nil, err
-			}
-		case authOAuth, authNone:
-			if entry.Auth.KeyFile != "" {
-				return nil, errors.New("auth mode forbids a key file")
-			}
-		case authBearer, authAPIKey:
-			if entry.Auth.KeyFile == "" {
-				return nil, errors.New("auth mode requires a key file")
-			}
-			route.key, err = loadSecret(path, entry.Auth.KeyFile)
-			if err != nil {
-				return nil, err
-			}
-		default:
-			return nil, errors.New("unsupported authentication mode")
+		route, compileErr := compileUpstream(path, entry)
+		if compileErr != nil {
+			return nil, compileErr
 		}
 		compiled[label] = route
 	}
@@ -183,8 +154,8 @@ func LoadConfig(path string) (*Config, error) {
 		upstreamID := id
 		if entry.UpstreamModel != nil {
 			upstreamID = *entry.UpstreamModel
-			if route.mode != planMode || modelLabel(upstreamID) == "" || modelLabel(id) == "" {
-				return nil, errors.New("upstream_model requires a chatgpt_plan route and valid model IDs")
+			if (route.mode != planMode && route.mode != codexMode) || modelLabel(upstreamID) == "" || modelLabel(id) == "" {
+				return nil, errors.New("upstream_model requires a plan route and valid model IDs")
 			}
 		}
 		config.models[id] = model{upstreamModel: upstreamID, upstream: route, label: entry.Upstream, displayName: entry.DisplayName}
@@ -205,6 +176,54 @@ func LoadConfig(path string) (*Config, error) {
 	return config, nil
 }
 
+func compileUpstream(configPath string, entry upstreamConfig) (*upstream, error) {
+	messages, err := endpoint(entry.MessagesURL)
+	if err != nil {
+		return nil, err
+	}
+	var count *url.URL
+	if entry.CountTokensURL != "" {
+		count, err = endpoint(entry.CountTokensURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	attempts, err := retryAttempts(entry.Retry)
+	if err != nil {
+		return nil, err
+	}
+	route := &upstream{messages: messages, count: count, mode: entry.Auth.Mode, attempts: attempts}
+	if route.mode != planMode && entry.Auth.AccountDir != "" {
+		return nil, errors.New("account_dir requires chatgpt_plan")
+	}
+	if route.mode != codexMode && (entry.Auth.CredentialFile != "" || entry.Auth.Credential != "" || entry.Auth.CodexHome != "") {
+		return nil, errors.New("credential_file, credential and codex_home require codex_oauth")
+	}
+	switch route.mode {
+	case planMode:
+		route.accountDir, err = planAccountDir(configPath, entry, attempts)
+	case codexMode:
+		route.codex, err = codexSource(configPath, entry, attempts)
+	case authValarSSO:
+		route.valarFile, err = valarConfigPath(configPath, entry)
+	case authOAuth, authNone:
+		if entry.Auth.KeyFile != "" {
+			return nil, errors.New("auth mode forbids a key file")
+		}
+	case authBearer, authAPIKey:
+		if entry.Auth.KeyFile == "" {
+			return nil, errors.New("auth mode requires a key file")
+		}
+		route.key, err = loadSecret(configPath, entry.Auth.KeyFile)
+	default:
+		return nil, errors.New("unsupported authentication mode")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return route, nil
+}
+
 // Store an absolute path because authorization is loaded when the request arrives.
 func planAccountDir(configPath string, entry upstreamConfig, attempts int) (string, error) {
 	if entry.MessagesURL != planEndpoint {
@@ -223,6 +242,62 @@ func planAccountDir(configPath string, entry upstreamConfig, attempts int) (stri
 	absolute, err := filepath.Abs(dir)
 	if err != nil {
 		return "", errors.New("cannot resolve ChatGPT account directory")
+	}
+	return absolute, nil
+}
+
+func codexSource(configPath string, entry upstreamConfig, attempts int) (*chatgpt.CodexSource, error) {
+	if entry.MessagesURL != codexEndpoint {
+		return nil, errors.New("codex_oauth requires the ChatGPT Codex Responses endpoint")
+	}
+	if entry.CountTokensURL != "" || entry.Auth.KeyFile != "" || attempts > 1 {
+		return nil, errors.New("codex_oauth forbids an API key, token-count endpoint or generation retries")
+	}
+	if (entry.Auth.CredentialFile == "") == (entry.Auth.CodexHome == "") {
+		return nil, errors.New("codex_oauth requires exactly one of credential_file or codex_home")
+	}
+	if entry.Auth.CodexHome != "" && entry.Auth.Credential != "" {
+		return nil, errors.New("credential requires credential_file")
+	}
+	filePath := entry.Auth.CredentialFile
+	if entry.Auth.CodexHome != "" {
+		home, err := credentialPath(configPath, entry.Auth.CodexHome)
+		if err != nil {
+			return nil, err
+		}
+		filePath = filepath.Join(home, "auth.json")
+	}
+	filePath, err := credentialPath(configPath, filePath)
+	if err != nil {
+		return nil, err
+	}
+	source, err := chatgpt.NewCodexSource(filePath, entry.Auth.Credential)
+	if err != nil {
+		return nil, err
+	}
+	return source, nil
+}
+
+// credentialPath expands a leading ~/ and resolves a relative path from the
+// configuration file. Home expansion is deliberate: profiles may name a Codex
+// or Pi store outside the configuration directory.
+func credentialPath(configPath, value string) (string, error) {
+	if value == "" || strings.ContainsRune(value, '\x00') {
+		return "", errors.New("invalid credential path")
+	}
+	switch {
+	case value == "~" || strings.HasPrefix(value, "~/"):
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", errors.New("cannot resolve credential path")
+		}
+		value = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(value, "~"), "/"))
+	case !filepath.IsAbs(value):
+		value = filepath.Join(filepath.Dir(configPath), value)
+	}
+	absolute, err := filepath.Abs(value)
+	if err != nil {
+		return "", errors.New("cannot resolve credential path")
 	}
 	return absolute, nil
 }
@@ -370,7 +445,7 @@ func validateConfigJSON(body []byte) error {
 			}
 		}
 		auth, isAuth := entry["auth"].(map[string]any)
-		if !isAuth || !onlyFields(auth, "mode", "key_file", "account_dir") {
+		if !isAuth || !onlyFields(auth, "mode", "key_file", "account_dir", "credential_file", "credential", "codex_home") {
 			return errors.New("unknown authentication fields")
 		}
 	}

@@ -55,7 +55,7 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 	}
 	for _, entry := range config.models {
 		route := entry.upstream
-		if route.mode == planMode {
+		if route.mode == planMode || route.mode == codexMode {
 			server.hasPlan = true
 			continue
 		}
@@ -184,7 +184,7 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		localError(w, http.StatusNotFound)
 		return
 	}
-	if entry.upstream.mode == planMode {
+	if entry.upstream.mode == planMode || entry.upstream.mode == codexMode {
 		w.forwardedModel = modelLabel(entry.upstreamModel)
 		s.servePlan(w, r, id, entry, body)
 		return

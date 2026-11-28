@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "profile": "personal",
+  "listen": "127.0.0.1:43174",
+  "access_token_file": "secrets/codex-reuse-access.key",
+  "upstreams": {
+    "codex-personal": {
+      "messages_url": "https://chatgpt.com/backend-api/codex/responses",
+      "auth": { "mode": "codex_oauth", "codex_home": "~/.codex" }
+    },
+    "codex-work": {
+      "messages_url": "https://chatgpt.com/backend-api/codex/responses",
+      "auth": { "mode": "codex_oauth", "codex_home": "~/.codex-work" }
+    },
+    "pi-personal": {
+      "messages_url": "https://chatgpt.com/backend-api/codex/responses",
+      "auth": {
+        "mode": "codex_oauth",
+        "credential_file": "~/.pi/agent/auth.json",
+        "credential": "openai-codex-personal"
+      }
+    },
+    "pi-work": {
+      "messages_url": "https://chatgpt.com/backend-api/codex/responses",
+      "auth": {
+        "mode": "codex_oauth",
+        "credential_file": "~/.pi/agent/auth.json",
+        "credential": "openai-codex-work"
+      }
+    },
+    "anthropic": {
+      "messages_url": "https://api.anthropic.com/v1/messages",
+      "auth": { "mode": "oauth_passthrough" },
+      "count_tokens_url": "https://api.anthropic.com/v1/messages/count_tokens"
+    }
+  },
+  "models": {
+    "codex/gpt-6.2-sol": {
+      "upstream": "codex-personal",
+      "upstream_model": "gpt-6.2-sol",
+      "display_name": "Codex Personal · GPT"
+    },
+    "codex-work/gpt-6.2-sol": {
+      "upstream": "codex-work",
+      "upstream_model": "gpt-6.2-sol",
+      "display_name": "Codex Work · Sol 6.2"
+    },
+    "codex-work/gpt-6.2-astra": {
+      "upstream": "codex-work",
+      "upstream_model": "gpt-6.2-astra",
+      "display_name": "Codex Work · Astra 6.2"
+    },
+    "codex-work/gpt-6.1-terra": {
+      "upstream": "codex-work",
+      "upstream_model": "gpt-6.1-terra",
+      "display_name": "Codex Work · Terra 6.1"
+    },
+    "codex-work/gpt-6-luna": {
+      "upstream": "codex-work",
+      "upstream_model": "gpt-6-luna",
+      "display_name": "Codex Work · Luna 6"
+    },
+    "pi/gpt-6.2-sol": {
+      "upstream": "pi-personal",
+      "upstream_model": "gpt-6.2-sol",
+      "display_name": "Pi Personal · GPT"
+    },
+    "pi-work/gpt-6.2-sol": {
+      "upstream": "pi-work",
+      "upstream_model": "gpt-6.2-sol",
+      "display_name": "Pi Work · GPT"
+    },
+    "claude-opus-5-5": { "upstream": "anthropic", "display_name": "Opus via Claude subscription" }
+  }
+}

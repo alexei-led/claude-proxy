@@ -54,7 +54,7 @@ func TestValarDirectSSO(t *testing.T) {
 	pool := x509.NewCertPool()
 	pool.AddCert(fake.Certificate())
 	srv.transport.TLSClientConfig.RootCAs = pool
-	srv.transport.TLSClientConfig.ServerName = "example.com"
+	srv.transport.TLSClientConfig.ServerName = testTLSServerName
 	srv.transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var dial net.Dialer
 		return dial.DialContext(ctx, network, fake.Listener.Addr().String())

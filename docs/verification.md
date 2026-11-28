@@ -5,14 +5,15 @@ A passing fake-provider test does not prove a real provider or client combinatio
 
 ## Release readiness
 
-| Version | Notes | Scope |
-| --- | --- | --- |
-| `v0.1.0` | [Release notes](releases/v0.1.0.md) | Native proxy and initial public integration |
+| Version  | Notes                               | Scope                                                                                |
+| -------- | ----------------------------------- | ------------------------------------------------------------------------------------ |
+| `v0.1.0` | [Release notes](releases/v0.1.0.md) | Native proxy and initial public integration                                          |
 | `v0.1.1` | [Release notes](releases/v0.1.1.md) | Context-hint examples, scoped live evidence, documentation and workflow organization |
-| `v0.1.2` | [Release notes](releases/v0.1.2.md) | Homebrew distribution and release-to-tap automation |
-| `v0.1.3` | [Release notes](releases/v0.1.3.md) | Process-local `connect` helper for mixed model-proxy sessions |
-| `v0.1.4` | [Release notes](releases/v0.1.4.md) | Tool-schema `pattern` removal on server-key routes |
+| `v0.1.2` | [Release notes](releases/v0.1.2.md) | Homebrew distribution and release-to-tap automation                                  |
+| `v0.1.3` | [Release notes](releases/v0.1.3.md) | Process-local `connect` helper for mixed model-proxy sessions                        |
+| `v0.1.4` | [Release notes](releases/v0.1.4.md) | Tool-schema `pattern` removal on server-key routes                                   |
 | `v0.3.0` | [Release notes](releases/v0.3.0.md) | Prepared: source-labeled model attribution in request diagnostics                    |
+| `v0.6.0` | [Release notes](releases/v0.6.0.md) | Reuse Codex CLI and Pi credentials for ChatGPT plan routes                           |
 
 [GitHub Releases](https://github.com/alexei-led/claude-proxy/releases) is the source of publication status.
 Committed notes alone do not prove that a release exists.
@@ -100,7 +101,7 @@ Documented client commands use fake `claude` and `curl` functions during tests.
 | T8   | Catalog                                 | Complete sorted native IDs, mixed-profile inventory and no upstream calls                                    |
 | T9   | Public configuration procedure          | Profile-specific commands, no overwrite, reserved-header rejection and local catalog inspection              |
 | T10  | Mixed-provider workflow                 | Five scripted turns across four fake upstreams in each profile                                               |
-| T11  | Actual Claude Code/provider integration | Scoped live acceptance below, not full compatibility                                                                                                      |
+| T11  | Actual Claude Code/provider integration | Scoped live acceptance below, not full compatibility                                                         |
 | F1   | Dependency and privacy fitness          | Standard-library module inventory and focused behavior tests, no separate architecture test yet              |
 | F2   | Scope fitness                           | Behavior tests cover no rewriting, replay, fallback or automatic startup, broader scope tests remain pending |
 
@@ -129,14 +130,14 @@ They used the released v0.1.0 proxy, Claude Code 2.1.314 and router Mod 1.18.0.
 Requests contained synthetic prompts or a synthetic local file, not project code.
 The results describe the tested credentials and models, not universal provider support.
 
-| Model | Observed result |
-| --- | --- |
+| Model              | Observed result                                                                  |
+| ------------------ | -------------------------------------------------------------------------------- |
 | `claude-haiku-5-5` | Existing personal OAuth and the separate local header worked through Claude Code |
-| `deepseek-flash` | Native SSE, Claude Code replies, Read-tool completion and context hints worked |
-| `glm-5.3-flash` | Native SSE, Claude Code replies, Read-tool completion and context hints worked |
-| `mimo-v2.6-flash` | Native SSE, Claude Code replies and Read-tool completion worked |
-| `kimi-k2.7-code` | Native SSE, Claude Code replies and Read-tool completion worked |
-| `MiniMax-M3` | The tested key returned 401, `token is unusable`, directly and through the proxy |
+| `deepseek-flash`   | Native SSE, Claude Code replies, Read-tool completion and context hints worked   |
+| `glm-5.3-flash`    | Native SSE, Claude Code replies, Read-tool completion and context hints worked   |
+| `mimo-v2.6-flash`  | Native SSE, Claude Code replies and Read-tool completion worked                  |
+| `kimi-k2.7-code`   | Native SSE, Claude Code replies and Read-tool completion worked                  |
+| `MiniMax-M3`       | The tested key returned 401, `token is unusable`, directly and through the proxy |
 
 No proxy authentication fix was needed for that historical MiniMax result.
 A later replacement key was reported to work in direct Claude Code.
@@ -270,3 +271,19 @@ Before this change, a stream that the provider cut after its headers was logged 
 Table tests cover every outcome and its level, including client hang-ups before and during a stream. Usage-reader tests feed one SSE stream in 1-byte, 7-byte, 64-byte and whole chunks and require the same tokens and stop reason. They also cover a streamed `error` event, an oversized line, a JSON message and error body, a body over the 1 MiB limit, and rejection of unsafe provider labels and request IDs. Integration tests check that at `info` successful catalog and token-count requests write no record and a provider 429 writes one `warn` record; that a successful stream writes a `debug` record with usage, stop reason, request ID and time to first byte; that retry causes are logged as `529,529`; and that stats count tokens, outcomes and latency. Stats tests check that summaries cover only new traffic, leave out catalog reads and log the remainder at shutdown. Managed tests check that the log keeps one previous private file and that only `status` replies carry stats. A configuration test checks that `runtime.log_level` replaces the terminal default.
 
 A local smoke run used the built binary and a fake provider on loopback with dummy keys: one catalog read, one streamed success with usage, one provider 529 with a request ID, and one wrong local key. The terminal showed no catalog line, three request lines with time to first byte, tokens, error type and request ID where they applied, and two `STATS` lines at shutdown. `status` returned matching per-route counts. No real provider was called.
+
+## Codex credential reuse
+
+On 2026-11-28, the feature branch was exercised on macOS ARM64 with Claude Code 2.1.332, Router 1.33.1 and the existing ChatGPT grants on this machine. Only synthetic prompts were used. No refresh was forced, so the existing grants were not rotated.
+
+- `--check` accepted one profile with four upstreams: `~/.codex`, `~/.codex-work`, Pi `openai-codex-work` and Pi `openai-codex-personal`.
+- Manual Messages requests returned `OK` for `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra` and `gpt-6-luna` through `~/.codex-work`; the broker log reported matching forwarded and body-reported model IDs.
+- The same request returned `OK` through `~/.codex`, Pi work and Pi personal credentials.
+- A streamed request returned Anthropic `message_start` through `message_stop`.
+- `claude-proxy run` with Claude Code returned `ASTRA` for `gpt-6.2-astra`. A Read tool turn returned the first README line after two routed requests.
+- A visible agterm session (`codex-proxy-live`) ran the same `claude-proxy run` command and printed `AGTERM`; the completed output remains in the session.
+- A temporary router profile (`provider codex-gpt`) reported `routing on` for the tier model. `lowthink` moved a session started on `gpt-6.2-sol-router` to `gpt-6.2-sol`; broker stats show the routed request on `codex-work`.
+- The Anthropic subscription was not called: the account had reached its monthly limit. Only GPT routes were exercised.
+- Refresh and write-back were not exercised against a live grant. Unit tests cover rotation, lock reuse, a read-only or unwritable store, a write that is rejected and later repaired, an unavailable token service, a grant rotated by another process, a lost reply, a response without a new refresh token, legacy and issuer-checked logins, and Pi lock replacement with a fake token service.
+
+The temporary router profile was removed after the run. No saved credential was rewritten or copied.
