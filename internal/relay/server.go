@@ -35,6 +35,7 @@ type Server struct {
 	transport         *http.Transport
 	proxies           map[*url.URL]*httputil.ReverseProxy
 	slots             chan struct{}
+	hasPlan           bool
 	lifecycle         sync.Mutex
 	draining          bool
 	registeredClients int
@@ -54,6 +55,10 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 	}
 	for _, entry := range config.models {
 		route := entry.upstream
+		if route.mode == planMode {
+			server.hasPlan = true
+			continue
+		}
 		for _, target := range []*url.URL{route.messages, route.count} {
 			if target != nil {
 				server.proxies[target] = server.proxy(route, target)
@@ -178,6 +183,10 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		localError(w, http.StatusNotFound)
 		return
 	}
+	if entry.upstream.mode == planMode {
+		s.servePlan(w, r, id, entry.upstream, body)
+		return
+	}
 	if entry.upstream.mode == authOAuth {
 		if _, valid := oauthAuthorization(r.Header); !valid {
 			localError(w, http.StatusUnauthorized)
@@ -185,6 +194,9 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		}
 	} else {
 		body = stripToolPatterns(body)
+	}
+	if s.hasPlan {
+		body = nativePlanHistory(body)
 	}
 	// A non-replayable body prevents Transport from retrying a generation even
 	// when the client supplies an idempotency header. Only the relay's own

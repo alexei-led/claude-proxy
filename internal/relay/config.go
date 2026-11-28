@@ -24,9 +24,13 @@ const (
 	DefaultRouterProvider = "model-proxy"
 )
 
+const planMode = "chatgpt_plan"
+const planEndpoint = "https://api.openai.com/v1/responses"
+
 type authConfig struct {
-	Mode    string `json:"mode"`
-	KeyFile string `json:"key_file,omitempty"`
+	AccountDir string `json:"account_dir,omitempty"`
+	Mode       string `json:"mode"`
+	KeyFile    string `json:"key_file,omitempty"`
 }
 type retryConfig struct {
 	MaxAttempts int `json:"max_attempts"`
@@ -59,11 +63,12 @@ type fileConfig struct {
 	Models          map[string]modelConfig    `json:"models"`
 }
 type upstream struct {
-	messages *url.URL
-	count    *url.URL
-	mode     string
-	key      string
-	attempts int // total tries per request; 0 or 1 means no retry
+	accountDir string
+	messages   *url.URL
+	count      *url.URL
+	mode       string
+	key        string
+	attempts   int // total tries per request; 0 or 1 means no retry
 }
 type model struct {
 	upstream    *upstream
@@ -127,7 +132,15 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, retryErr
 		}
 		route := &upstream{messages: messages, count: count, mode: entry.Auth.Mode, attempts: attempts}
+		if route.mode != planMode && entry.Auth.AccountDir != "" {
+			return nil, errors.New("account_dir requires chatgpt_plan")
+		}
 		switch route.mode {
+		case planMode:
+			route.accountDir, err = planAccountDir(path, entry, attempts)
+			if err != nil {
+				return nil, err
+			}
 		case authOAuth, authNone:
 			if entry.Auth.KeyFile != "" {
 				return nil, errors.New("auth mode forbids a key file")
@@ -175,6 +188,28 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	config.fingerprint = sha256.Sum256(snapshot)
 	return config, nil
+}
+
+// Store an absolute path because authorization is loaded when the request arrives.
+func planAccountDir(configPath string, entry upstreamConfig, attempts int) (string, error) {
+	if entry.MessagesURL != planEndpoint {
+		return "", errors.New("chatgpt_plan requires the public OpenAI Responses endpoint")
+	}
+	if entry.Auth.AccountDir == "" || strings.ContainsRune(entry.Auth.AccountDir, '\x00') {
+		return "", errors.New("chatgpt_plan requires a local account directory")
+	}
+	if entry.CountTokensURL != "" || entry.Auth.KeyFile != "" || attempts > 1 {
+		return "", errors.New("chatgpt_plan forbids an API key, token-count endpoint or generation retries")
+	}
+	dir := entry.Auth.AccountDir
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(filepath.Dir(configPath), dir)
+	}
+	absolute, err := filepath.Abs(dir)
+	if err != nil {
+		return "", errors.New("cannot resolve ChatGPT account directory")
+	}
+	return absolute, nil
 }
 
 func readConfig(path string) (fileConfig, error) {
@@ -320,7 +355,7 @@ func validateConfigJSON(body []byte) error {
 			}
 		}
 		auth, isAuth := entry["auth"].(map[string]any)
-		if !isAuth || !onlyFields(auth, "mode", "key_file") {
+		if !isAuth || !onlyFields(auth, "mode", "key_file", "account_dir") {
 			return errors.New("unknown authentication fields")
 		}
 	}

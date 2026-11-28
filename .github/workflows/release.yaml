@@ -53,8 +53,9 @@ jobs:
             done
           done
           cp LICENSE dist/LICENSE
+          bash scripts/third-party-notices.sh > dist/THIRD_PARTY_NOTICES.txt
           cp "docs/releases/$RELEASE_TAG.md" dist/RELEASE_NOTES.md
-          (cd dist && sha256sum claude-proxy_* LICENSE > SHA256SUMS)
+          (cd dist && sha256sum claude-proxy_* LICENSE THIRD_PARTY_NOTICES.txt > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: binaries
@@ -83,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum --check SHA256SUMS)
-          gh release create "$RELEASE_TAG" dist/claude-proxy_* dist/LICENSE dist/SHA256SUMS \
+          gh release create "$RELEASE_TAG" dist/claude-proxy_* dist/LICENSE dist/THIRD_PARTY_NOTICES.txt dist/SHA256SUMS \
             --verify-tag --title "$RELEASE_TAG" --notes-file dist/RELEASE_NOTES.md \
             --latest
 

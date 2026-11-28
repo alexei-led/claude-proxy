@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/alexei-led/claude-proxy/internal/chatgpt"
 	"github.com/alexei-led/claude-proxy/internal/console"
 	"github.com/alexei-led/claude-proxy/internal/managed"
 	"github.com/alexei-led/claude-proxy/internal/relay"
@@ -53,6 +54,11 @@ func main() {
 func run(ctx context.Context, args []string, logger *slog.Logger, level *slog.LevelVar) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "codex-login":
+			if len(args) != 3 || args[1] != "--account-dir" || args[2] == "" {
+				return errors.New("usage: claude-proxy codex-login --account-dir DIRECTORY")
+			}
+			return chatgpt.Login(ctx, args[2], os.Stderr)
 		case "connect":
 			return connect(ctx, args[1:])
 		case "run":

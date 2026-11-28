@@ -7,7 +7,7 @@
 - Bash for the documented-command tests.
 - Node.js 22 or later for optional router-profile validation.
 
-Production code and Go tests use the standard library.
+The ChatGPT adapter pins the CLIProxyAPI translator, OIDC verifier and OAuth helpers in go.mod.
 Go 1.27.4 fixes the `net/http` issue [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859).
 CI and release builds pin this version. The module minimum also rejects older toolchains.
 The Makefile uses `GOTOOLCHAIN=local`. No Makefile target installs or upgrades tools.
@@ -53,7 +53,7 @@ It does not prove live capability support or current prices.
 1. Use a non-default branch.
 2. Preserve unrelated changes.
 3. Add a regression test for each behavior change.
-4. Keep production dependencies in the standard library.
+4. Prefer the standard library for relay code. Review changes to authentication and translation dependencies.
 5. Keep provider keys and user configuration outside version control.
 6. Run the relevant checks before review.
 7. State which checks did not run and why.
@@ -89,7 +89,7 @@ PR and main-branch CI run on Linux and macOS.
 Both CI and release use `make check` as the shared quality gate.
 The lint action installs the pinned binary without a separate lint run.
 `make check` performs schema validation, lint, formatting, vet, tests, race tests,
-build and the standard-library module check.
+build and the module verification and tidy checks.
 
 The release workflow starts only from a version tag.
 It first requires nonempty committed notes at `docs/releases/<tag>.md`.
@@ -97,7 +97,7 @@ It then runs the same checks on Linux and cross-builds macOS/Linux for amd64/arm
 The build job has read-only repository access.
 Only the publication job receives write access.
 
-Assets contain four binaries, LICENSE and SHA256SUMS.
+Assets contain four binaries, LICENSE, THIRD_PARTY_NOTICES.txt and SHA256SUMS. The notices are generated from the Go toolchain license and dependency metadata at the selected module versions.
 The publication job verifies checksums and uses the committed notes as its release body.
 Version tags publish regular releases and mark them latest.
 To promote an existing published version without rebuilding, run the

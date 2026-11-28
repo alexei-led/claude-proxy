@@ -110,3 +110,40 @@ func TestConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanAccountConfig(t *testing.T) {
+	const destination = "http://127.0.0.1:12345/native/messages"
+	const auth = `"mode":"chatgpt_plan","account_dir":"accounts/personal"`
+	for _, tc := range []struct{ name, old, value string }{
+		{"positive", "", ""},
+		{"alternate origin", planEndpoint, "https://example.invalid/v1/responses"},
+		{"counting endpoint", urlFragment, `"count_tokens_url":"https://api.openai.com/count",` + urlFragment},
+		{"retry", urlFragment, `"retry":{"max_attempts":2},` + urlFragment},
+		{"key", auth, auth + `,"key_file":"secrets/key"`},
+		{"missing account", auth, `"mode":"chatgpt_plan"`},
+		{"wrong auth mode", planMode, authNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := configFixture(t, func(body string) string {
+				body = strings.NewReplacer(oauthFragment, auth, destination, planEndpoint).Replace(body)
+				if tc.old != "" {
+					body = strings.Replace(body, tc.old, tc.value, 1)
+				}
+				return body
+			})
+			cfg, err := LoadConfig(path)
+			if tc.old != "" {
+				if err == nil {
+					t.Fatal("accepted invalid plan configuration")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dir := cfg.models[testModel].upstream.accountDir; dir != filepath.Join(filepath.Dir(path), "accounts/personal") {
+				t.Errorf("unexpected account directory %s", dir)
+			}
+		})
+	}
+}

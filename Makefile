@@ -31,4 +31,5 @@ build:
 	CGO_ENABLED=0 go build -trimpath -o bin/claude-proxy ./cmd/claude-proxy
 
 check: fmt-check lint vet test race build
-	test "$$(go list -m all)" = github.com/alexei-led/claude-proxy
+	go mod verify
+	go mod tidy -diff
