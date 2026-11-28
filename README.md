@@ -40,10 +40,10 @@ Released builds are available through Homebrew:
 brew install alexei-led/tap/claude-proxy
 ```
 
-To try the subscription feature before its first release, [build the PR version](docs/chatgpt-plan.md#1-use-a-build-with-subscription-support). Homebrew installs the binary only. [Formula trust](docs/integration.md#1-install-the-proxy-and-prepare-the-client) · [Release binaries](https://github.com/alexei-led/claude-proxy/releases)
+For ChatGPT subscription setup, follow the [login and routing guide](docs/chatgpt-plan.md). Homebrew installs the binary only. [Formula trust](docs/integration.md#1-install-the-proxy-and-prepare-the-client) · [Release binaries](https://github.com/alexei-led/claude-proxy/releases)
 
 ## Documentation
 
 [ChatGPT subscription quickstart](docs/chatgpt-plan.md) · [Native providers and mixed routing](docs/integration.md) · [Configuration reference](docs/configuration.md) · [Architecture](docs/design.md) · [Verification and live-test coverage](docs/verification.md)
 
-[Build and contribute](CONTRIBUTING.md) · [Release notes](docs/releases/v0.1.2.md) · [MIT license](LICENSE)
+[Build and contribute](CONTRIBUTING.md) · [Release notes](docs/releases/v0.5.0.md) · [MIT license](LICENSE)

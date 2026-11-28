@@ -2,20 +2,22 @@
 
 Sign in once, add a GPT route, and select it from Claude Code. The same mixed profile can send a GPT turn to your ChatGPT plan, a Claude turn to your Anthropic subscription, and a DeepSeek turn to your API-key account. Each model ID selects one upstream. Several agents using the same profile can share the broker and ChatGPT registration.
 
-## 1. Use a build with subscription support
+## 1. Install claude-proxy
 
-You need Claude Code and a build of `claude-proxy` that includes `codex-login`. To try [PR #18](https://github.com/alexei-led/claude-proxy/pull/18) before its first release, run these commands from the repository root with Go 1.27.4 or later. The PATH setting selects the preview binary for this terminal and for launchers such as `ce`.
+Install Claude Code and claude-proxy v0.5.0 or later. For a fresh Homebrew install, run `brew install alexei-led/tap/claude-proxy`. To upgrade an existing installation:
 
 ```sh
-git fetch origin pull/18/head
-git worktree add --detach ../claude-proxy-plan-preview FETCH_HEAD
-cd ../claude-proxy-plan-preview
-make build
-export PATH="$PWD/bin:$PATH"
+brew update
+brew upgrade alexei-led/tap/claude-proxy
 claude-proxy --version
 ```
 
-If you already have a build with this feature, use it directly. The fresh-profile instructions below copy a file from the repository checkout.
+The fresh-profile example below uses a file from the repository. To get a checkout matching this release:
+
+```sh
+git clone --branch v0.5.0 --depth 1 https://github.com/alexei-led/claude-proxy.git
+cd claude-proxy
+```
 
 ## 2. Authorize your subscription
 
