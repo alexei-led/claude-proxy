@@ -199,7 +199,7 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		}
 	}
 	lockWait := codexLockWait
-	if repairing {
+	if repairing && time.Now().Before(s.fallback.expires) {
 		lockWait = codexRepairLockWait
 	}
 	unlock, err := lockCredential(ctx, s.file, s.format, lockWait)
@@ -289,8 +289,9 @@ func (s *CodexSource) settle(credential codexCredential, spent string, tokens co
 // lockFailure keeps a still-valid token, or a rotated grant held in memory,
 // usable when the owner's lock is unavailable or contended.
 func (s *CodexSource) lockFailure(credential codexCredential, repairing bool, err error) (codexCredential, error) {
-	if repairing {
-		s.persistAfter = time.Now().Add(codexPersistRetry)
+	now := time.Now()
+	if repairing && now.Before(s.fallback.expires) {
+		s.persistAfter = now.Add(codexPersistRetry)
 	}
 	if s.fallback != nil && s.fallbackFor == credential.refresh && time.Now().Before(s.fallback.expires) {
 		return *s.fallback, nil
@@ -341,11 +342,10 @@ func (s *CodexSource) repairLocked(credential codexCredential) (codexCredential,
 		return credential, false
 	}
 	now := time.Now()
-	if now.Before(s.persistAfter) {
-		if now.Before(s.fallback.expires) {
-			return *s.fallback, true
-		}
-		return credential, false
+	// A cooldown protects a still-servable fallback; once it expires, repair is
+	// the only recovery and must not wait for the cooldown.
+	if now.Before(s.fallback.expires) && now.Before(s.persistAfter) {
+		return *s.fallback, true
 	}
 	if err := requireWritable(s.file); err != nil {
 		s.persistAfter = now.Add(codexPersistRetry)

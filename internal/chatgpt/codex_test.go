@@ -1060,6 +1060,7 @@ func TestCodexPersistRepairsAfterFallbackExpiry(t *testing.T) {
 	if _, err = source.Access(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	source.persistAfter = time.Now().Add(time.Hour)
 	if err = os.Chmod(directory, 0o700); err != nil { // #nosec G302 -- restore a directory.
 		t.Fatal(err)
 	}
