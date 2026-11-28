@@ -64,6 +64,7 @@ type fileConfig struct {
 	Models          map[string]modelConfig    `json:"models"`
 }
 type upstream struct {
+	valarFile  string
 	accountDir string
 	messages   *url.URL
 	count      *url.URL
@@ -140,6 +141,11 @@ func LoadConfig(path string) (*Config, error) {
 		switch route.mode {
 		case planMode:
 			route.accountDir, err = planAccountDir(path, entry, attempts)
+			if err != nil {
+				return nil, err
+			}
+		case authValarSSO:
+			route.valarFile, err = valarConfigPath(path, entry)
 			if err != nil {
 				return nil, err
 			}

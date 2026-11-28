@@ -53,6 +53,11 @@ func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy 
 			// Rewrite runs after hop-by-hop cleanup. Never reconstruct arbitrary
 			// client headers on non-OAuth routes.
 			pr.Out.Header = outboundHeaders(pr.Out.Header, route, oauth)
+			if route.mode == authValarSSO {
+				// Only the validated, request-local Valar session supplies these headers.
+				session := pr.In.Context().Value(valarSessionKey{}).(valarSession)
+				session.authorize(pr.Out.Header)
+			}
 			pr.Out.GetBody = nil
 			pr.Out.Trailer = nil
 		},
