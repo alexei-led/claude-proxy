@@ -1,5 +1,7 @@
 # User guide
 
+**Using a ChatGPT subscription?** Start with the [subscription quickstart](chatgpt-plan.md) for sign-in, a complete profile and a first GPT turn. This guide covers native providers and automatic routing.
+
 Configure Claude Code with an automatically started per-profile local proxy, or use manual mode when needed.
 This recipe also prepares an optional mixed model-router profile.
 The proxy does not require the Mod for direct native model selection.
@@ -8,7 +10,7 @@ No extra launcher is required.
 Read [release readiness](verification.md#release-readiness) before a real session.
 
 CAUTION: Authorize every destination before use.
-The selected provider receives the full unchanged conversation history.
+The selected provider receives conversation history. GPT turns use the translated history described in the subscription quickstart.
 
 ## 1. Install the proxy and prepare the client
 

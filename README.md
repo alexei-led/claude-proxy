@@ -1,50 +1,49 @@
 # claude-proxy
 
-**One local endpoint for Claude Code. Native providers and ChatGPT plan models.**
+Use **your ChatGPT subscription for GPT and your Claude subscription for Claude** in the same Claude Code session. Multiple agents can share one local broker. Choose a model yourself or let [claude-model-router](https://github.com/alexei-led/claude-router) pick one each turn.
 
-claude-proxy is a local Anthropic Messages endpoint.
-Keep one connection while selecting models from different providers.
-Each exact model ID selects one configured upstream.
+## Start with your ChatGPT subscription
 
-![Claude Code sends a native request through one local proxy to one selected provider.](docs/assets/overview.svg)
+1. Sign in once on the machine that runs the broker. Open the printed URL and approve plan usage for `claude-proxy`.
 
-- **Native requests and streams.** Native providers retain their passthrough routes. Optional per-upstream retry of 503/529 answers.
-- **Separate credentials.** Session OAuth on explicit passthrough routes. Server-held keys for other providers.
-- **Local only.** One Go binary, a loopback listener and a private local token.
+   ```sh
+   claude-proxy codex-login --account-dir "${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy/accounts/personal"
+   ```
 
-Select models directly or use [claude-model-router](https://github.com/alexei-led/claude-router)
-with a mixed profile. The router chooses the model and effort.
-For a GPT route, sign in with ChatGPT and use the built-in Codex translator. See [ChatGPT plan setup](docs/chatgpt-plan.md).
+2. Add the `codex` upstream and a GPT model ID to your profile. The [subscription quickstart](docs/chatgpt-plan.md) has copyable commands for a first installation and the exact changes for an existing mixed profile.
+3. Start Claude Code. With the example profile installed by the quickstart:
 
-> **Compatibility limits:** [scoped live results](docs/verification.md#live-acceptance) cover specific client/model combinations.
-> OAuth refresh, billing and untested provider combinations remain unverified.
+   ```sh
+   claude-proxy run --config "${XDG_CONFIG_HOME:-$HOME/.config}/claude-proxy/chatgpt-demo.json" -- claude --model gpt-6.2-sol
+   ```
+
+The proxy uses a separate OpenAI authorization for your account. Claude Code keeps its own Anthropic login. GPT model availability depends on the selected ChatGPT account. [Complete two-subscription example](examples/chatgpt-personal.json) · [Verify plan usage](https://chatgpt.com/settings/usage)
+
+```mermaid
+flowchart TD
+    A["Claude Code sessions"] --> B["Shared claude-proxy broker"]
+    B -->|GPT model ID| C["Built-in Messages to Responses translator"]
+    C --> D["OpenAI · ChatGPT plan"]
+    B -->|Claude model ID| E["Anthropic · Claude subscription"]
+    B -->|DeepSeek model ID| F["DeepSeek · provider API key"]
+```
+
+## API keys
+
+DeepSeek and other providers with an Anthropic Messages endpoint can use their own keys alongside both subscriptions. For GPT billed through a gateway, see the [OpenRouter key example](docs/chatgpt-plan.md#optional-api-keys). Direct OpenAI Platform API-key billing is currently unsupported. The built-in GPT route uses the ChatGPT plan grant.
 
 ## Install
+
+Released builds are available through Homebrew:
 
 ```sh
 brew install alexei-led/tap/claude-proxy
 ```
 
-After configuring a profile, launch an opted-in client. The matching proxy starts automatically and is shared by sessions using that configuration:
+To try the subscription feature before its first release, [build the PR version](docs/chatgpt-plan.md#1-use-a-build-with-subscription-support). Homebrew installs the binary only. [Formula trust](docs/integration.md#1-install-the-proxy-and-prepare-the-client) · [Release binaries](https://github.com/alexei-led/claude-proxy/releases)
 
-```sh
-claude-proxy run --config /path/to/profile.json -- claude --model 'deepseek-flash[1m]'
-```
+## Documentation
 
-Homebrew is the default install method. It installs only the binary.
-If Homebrew requests third-party trust, use the
-[formula-specific trust step](docs/integration.md#1-install-the-proxy-and-prepare-the-client).
-Configuration and startup remain manual.
-[Direct binaries](https://github.com/alexei-led/claude-proxy/releases) and
-[source builds](CONTRIBUTING.md#build-and-tests) remain available.
+[ChatGPT subscription quickstart](docs/chatgpt-plan.md) · [Native providers and mixed routing](docs/integration.md) · [Configuration reference](docs/configuration.md) · [Architecture](docs/design.md) · [Verification and live-test coverage](docs/verification.md)
 
-## Explore
-
-[User guide →](docs/integration.md) ·
-[Configuration reference](docs/configuration.md) ·
-[Architecture](docs/design.md) ·
-[Tests and readiness](docs/verification.md)
-
-[Build and contribute](CONTRIBUTING.md) ·
-[Release notes](docs/releases/v0.1.2.md) ·
-[MIT license](LICENSE)
+[Build and contribute](CONTRIBUTING.md) · [Release notes](docs/releases/v0.1.2.md) · [MIT license](LICENSE)
