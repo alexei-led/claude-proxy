@@ -93,7 +93,7 @@ A repeated foreground start reports an existing matching server and exits withou
 }
 ```
 
-`log_level` is optional: `trace`, `debug`, `info`, `warn` or `error`. Without it, a foreground terminal uses `debug`, which shows each successful generation, and a detached managed broker uses `info`, which keeps problems and summaries only. See [Logs](#logs) for what each level adds.
+`log_level` is optional: `trace`, `debug`, `info`, `warn` or `error`. Without it, a foreground terminal uses `debug`, which shows each successful generation, and a detached managed broker uses `info`, which shows problems, summaries and short successful Messages records. See [Logs](#logs) for what each level adds.
 
 `response_header_timeout` defaults to `180s` and accepts 1 second to 10 minutes. It is how long one upstream try may take to start answering. Raise it for a provider that queues requests under load. It covers the wait after the request was sent; a dial or TLS handshake that stalls fails with 504 after its own 10 seconds.
 
@@ -288,19 +288,21 @@ Logs record lifecycle events, one record per request that deserves attention, an
 | Level   | Records                                                                               |
 | ------- | ------------------------------------------------------------------------------------- |
 | `warn`  | Any failure: local rejection, capacity 429, provider error, timeout, broken stream    |
-| `info`  | Lifecycle, 5-minute summaries, requests that succeeded after a retry, client hang-ups |
-| `debug` | Each successful generation                                                            |
-| `trace` | Successful catalog and token-count requests                                           |
+| `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups |
+| `debug` | Detailed successful generation records |
+| `trace` | Successful catalog requests and token counts without retries |
 
 A setting shows its level and everything above it. The defaults are `debug` in a foreground terminal and `info` in a managed broker; `runtime.log_level` overrides both.
 
 ### Request records
 
-Every record has the profile, method, path kind (`messages`, `count_tokens`, `models` or `unknown`), status, outcome, elapsed time and byte counts. Other fields appear only when they apply:
+Each record has the profile, relay request ID, method, path kind (`messages`, `count_tokens`, `models` or `unknown`), status, outcome and elapsed time. The short success record at `info` also has the route and retry details, if applicable. Detailed records include byte counts. Other fields appear only when they apply:
 
 | Field                                                                      | Meaning                                                                                                             |
 | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `outcome`                                                                  | `ok`, `rejected`, `busy`, `upstream_error`, `upstream_unreachable`, `timeout`, `upstream_broken` or `client_closed` |
+| `outcome`                                                                  | `ok`, `rejected`, `busy`, `upstream_error`, `upstream_unreachable`, `timeout`, `upstream_broken`, `client_closed`, `credential_error` or `internal_error` |
+| `relay_request_id` | Local ID in the `X-Relay-Request-Id` response header. Each client retry gets a new ID. The relay does not send it upstream. |
+| `failure_origin`, `failure_cause` | Bounded failure source and cause. These fields do not contain raw errors or provider messages. |
 | `model`, `upstream`                                                        | Requested model and configured upstream of a recognized route                                                       |
 | `forwarded_model`                                                          | Safe, untruncated native model ID handed to the upstream proxy, when representable                                  |
 | `body_reported_model`                                                      | Model reported in a Messages JSON body or SSE `message_start.message.model`                                         |
@@ -319,7 +321,7 @@ The terminal format shows these facts on one line. Model identity fields have ex
 
 Model reports are claims from the upstream, not independent backend attestation. A response body can echo the requested model. A header can disagree with that body. The proxy retains each available identity separately and does not infer served effort, change the route or retry because of a disagreement. An absent report means unknown, not proof that the requested model served the request.
 
-Successful generation records require `runtime.log_level: "debug"` in managed mode. Model reports follow the existing request log levels and do not create additional records.
+Successful generation records are short at `info` and detailed at `debug` or `trace`. Each request has at most one completion record, subject to the configured log level. The provider request ID is separate from the relay request ID. Model reports do not create additional records.
 
 ### Stats
 

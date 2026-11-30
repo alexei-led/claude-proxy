@@ -10,19 +10,27 @@ import (
 )
 
 // LevelTrace marks records with no troubleshooting value: successful catalog
-// and token-count requests.
+// and token-count requests without retries.
 const LevelTrace = slog.LevelDebug - 4
+
+const (
+	failureProvider  = "provider"
+	failureTransport = "transport"
+	reasonDial       = "dial"
+)
 
 // Request outcomes. Every request ends in exactly one; stats count them.
 const (
-	outcomeOK           = "ok"
-	outcomeRejected     = "rejected"             // local validation or authentication failed
-	outcomeBusy         = "busy"                 // all forwarding slots taken, or draining
-	outcomeUpstreamErr  = "upstream_error"       // upstream answered with an error
-	outcomeUnreachable  = "upstream_unreachable" // connection, TLS or protocol failure
-	outcomeTimeout      = "timeout"              // no upstream response headers in time
-	outcomeBroken       = "upstream_broken"      // upstream cut the response after it began
-	outcomeClientClosed = "client_closed"        // the client left before the response ended
+	outcomeOK            = "ok"
+	outcomeInternalError = "internal_error"
+	outcomeAuthFailure   = "credential_error"
+	outcomeRejected      = "rejected"             // local validation or authentication failed
+	outcomeBusy          = "busy"                 // all forwarding slots taken, or draining
+	outcomeUpstreamErr   = "upstream_error"       // upstream answered with an error
+	outcomeUnreachable   = "upstream_unreachable" // connection, TLS or protocol failure
+	outcomeTimeout       = "timeout"              // no upstream response headers in time
+	outcomeBroken        = "upstream_broken"      // upstream cut the response after it began
+	outcomeClientClosed  = "client_closed"        // the client left before the response ended
 )
 
 var logLevels = map[string]slog.Level{
@@ -56,14 +64,12 @@ func boundedLabel(value string) string {
 	return value
 }
 
-// requestLevel keeps routine success out of default logs: problems are WARN,
-// events worth a glance are INFO, plain success is DEBUG or TRACE.
+// requestLevel selects INFO for successful Messages and retried requests.
+// Other successful utility requests use TRACE; failures use WARN.
 func requestLevel(kind, result string, retries int) slog.Level {
 	switch {
-	case result == outcomeOK && retries > 0, result == outcomeClientClosed:
+	case result == outcomeOK && (retries > 0 || kind == kindMessages), result == outcomeClientClosed:
 		return slog.LevelInfo
-	case result == outcomeOK && kind == kindMessages:
-		return slog.LevelDebug
 	case result == outcomeOK:
 		return LevelTrace
 	default:
@@ -79,6 +85,10 @@ func requestOutcome(w *responseSummary, aborted, clientGone bool) string {
 		return outcomeClientClosed
 	case aborted:
 		return outcomeBroken
+	case w.failureOrigin == "credential":
+		return outcomeAuthFailure
+	case w.failureOrigin == failureProvider:
+		return outcomeUpstreamErr
 	case w.category != "":
 		switch w.status {
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
@@ -98,20 +108,40 @@ func requestOutcome(w *responseSummary, aborted, clientGone bool) string {
 // logRequest writes one access record. Optional fields appear only when set.
 func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kind, result string, elapsed time.Duration) {
 	level := requestLevel(kind, result, w.retries)
+	detailed := true
+	if result == outcomeOK && kind == kindMessages && level == slog.LevelInfo && s.logger != nil {
+		if s.logger.Enabled(ctx, slog.LevelDebug) {
+			level = slog.LevelDebug
+		} else {
+			detailed = false
+		}
+	}
 	if s.logger == nil || !s.logger.Enabled(ctx, level) {
 		return
 	}
 	attrs := []slog.Attr{
 		slog.String("profile", s.config.profile), slog.String("method", methodKind(method)),
 		slog.String("path", kind), slog.Int("status", w.status), slog.String("outcome", result),
-		slog.Duration("elapsed", elapsed),
-		slog.Int("request_bytes", w.requestBytes), slog.Int("response_bytes", w.bytes),
+		slog.Duration("elapsed", elapsed), slog.String("relay_request_id", w.relayID),
 	}
 	add := func(key, value string) {
 		if value != "" {
 			attrs = append(attrs, slog.String(key, value))
 		}
 	}
+	if !detailed {
+		add("model", w.model)
+		add("upstream", w.upstream)
+		if w.retries > 0 {
+			attrs = append(attrs, slog.Int("retries", w.retries))
+			add("retry_reasons", strings.Join(w.retryReasons, ","))
+		}
+		s.logger.LogAttrs(ctx, level, "request", attrs...)
+		return
+	}
+	attrs = append(attrs, slog.Int("request_bytes", w.requestBytes), slog.Int("response_bytes", w.bytes))
+	add("failure_origin", w.failureOrigin)
+	add("failure_cause", w.failureCause)
 	add("model", w.model)
 	add("upstream", w.upstream)
 	if w.forwarded {

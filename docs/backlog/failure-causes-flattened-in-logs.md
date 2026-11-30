@@ -1,10 +1,12 @@
 ---
-worth: yes
+worth: done
 where: internal/relay/forward.go:44
 added: 2026-11-30
 ---
 
 # Logs and client errors flatten distinct failure causes
+
+Status: done. The relay now records bounded failure origins and causes. Credential failures are separate from local capacity limits.
 
 Priority: medium.
 

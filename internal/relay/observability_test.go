@@ -1,17 +1,30 @@
 package relay
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
+	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+const testInfoLevel = "INFO"
 
 func TestRequestOutcome(t *testing.T) {
 	cases := []struct {
@@ -50,7 +63,7 @@ func TestRequestLevel(t *testing.T) {
 		retries      int
 		want         slog.Level
 	}{
-		{kindMessages, outcomeOK, 0, slog.LevelDebug},
+		{kindMessages, outcomeOK, 0, slog.LevelInfo},
 		{kindCountTokens, outcomeOK, 0, LevelTrace},
 		{kindModels, outcomeOK, 0, LevelTrace},
 		{kindMessages, outcomeOK, 1, slog.LevelInfo},
@@ -319,7 +332,7 @@ func TestRetryReasonsAreLogged(t *testing.T) {
 	roundTrip(t, local.Client(), networkRequest(t, local.URL, messagesPath, testBody))
 	local.Close()
 	records := jsonRecords(t, &logs, "request")
-	if len(records) != 1 || records[0]["retry_reasons"] != "529,529" || records[0]["retries"] != 2.0 || records[0]["level"] != "INFO" {
+	if len(records) != 1 || records[0]["retry_reasons"] != "529,529" || records[0]["retries"] != 2.0 || records[0]["level"] != testInfoLevel {
 		t.Fatalf("records = %v", records)
 	}
 }
@@ -382,7 +395,7 @@ func TestLogLevelConfiguration(t *testing.T) {
 		{"debug", slog.LevelDebug, true},
 		{"warn", slog.LevelWarn, true},
 		{"verbose", 0, false},
-		{"INFO", 0, false},
+		{testInfoLevel, 0, false},
 	} {
 		path := configFixture(t, func(body string) string {
 			if tc.value == "" {
@@ -406,5 +419,303 @@ func TestTraceLevelIsNamed(t *testing.T) {
 	logger.Log(t.Context(), LevelTrace, "request")
 	if !strings.Contains(logs.String(), `"level":"TRACE"`) {
 		t.Fatalf("trace level unnamed: %s", logs.String())
+	}
+}
+
+func TestRelayRequestIDAndInfoSuccess(t *testing.T) {
+	_, local, logs := observedRelay(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Relay-Request-Id") != "" {
+			t.Error("relay ID sent upstream")
+		}
+		w.Header().Set("X-Relay-Request-Id", "provider-value")
+		_, _ = io.WriteString(w, "ok")
+	}, slog.LevelInfo)
+	ids := make([]string, 0, 2)
+	for range 2 {
+		req := networkRequest(t, local.URL, messagesPath, testBody)
+		req.Header.Set("X-Relay-Request-Id", "client-value")
+		resp, body := roundTrip(t, local.Client(), req)
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatal("response changed")
+		}
+		ids = append(ids, resp.Header.Get("X-Relay-Request-Id"))
+	}
+	local.Close()
+	records := jsonRecords(t, logs, "request")
+	if len(records) != 2 || ids[0] == "" || ids[1] == "" || ids[0] == ids[1] {
+		t.Fatalf("ids %v records %v", ids, records)
+	}
+	for i, id := range ids {
+		if id == "provider-value" || id == "client-value" || records[i]["relay_request_id"] != id || records[i]["level"] != testInfoLevel || records[i]["outcome"] != outcomeOK {
+			t.Fatalf("id %q record %v", id, records[i])
+		}
+		if _, ok := records[i]["request_bytes"]; ok {
+			t.Fatalf("detailed INFO record: %v", records[i])
+		}
+	}
+}
+
+func TestUnexpectedPanicIsFailure(t *testing.T) {
+	for _, status := range []int{0, 200} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var logs bytes.Buffer
+			relay := NewServer(testConfig(t), slog.New(slog.NewJSONHandler(&logs, nil)))
+			w := &responseSummary{ResponseWriter: httptest.NewRecorder(), start: time.Now()}
+			if status != 0 {
+				w.WriteHeader(status)
+			}
+			func() {
+				defer func() {
+					if recover() != "private panic" {
+						t.Error("panic not preserved")
+					}
+				}()
+				func() { defer relay.finishRequest(t.Context(), w, "POST", kindMessages); panic("private panic") }()
+			}()
+			records := jsonRecords(t, &logs, "request")
+			if len(records) != 1 || records[0]["outcome"] != "internal_error" || strings.Contains(logs.String(), "private panic") {
+				t.Fatalf("records %v", records)
+			}
+			if relay.Stats().Routes[0].Outcomes["internal_error"] != 1 {
+				t.Fatal("failure not counted")
+			}
+		})
+	}
+}
+
+func TestPlanFailureCauseIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		code, cause string
+		status      int
+	}{{"rate_limit_exceeded", "rate_limit_exceeded", 429}, {"invalid_prompt", "invalid_prompt", 400}, {"private-provider-detail", "unknown_code", 502}} {
+		for _, started := range []bool{false, true} {
+			recorder := httptest.NewRecorder()
+			w := &responseSummary{ResponseWriter: recorder}
+			if started {
+				w.WriteHeader(http.StatusOK)
+			}
+			err := writePlanFailure(w, []byte(`{"error":{"code":"`+tc.code+`"}}`))
+			if err != nil || w.failureOrigin != failureProvider || w.failureCause != tc.cause || (!started && w.status != tc.status) || (started && w.status != http.StatusOK) {
+				t.Fatalf("%+v started=%v: %+v err=%v", tc, started, w, err)
+			}
+		}
+	}
+}
+
+func TestRelayIDOnInformationalAndLocalResponses(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, _ *http.Request) {
+		w := &responseSummary{ResponseWriter: out, relayID: "local-id"}
+		w.Header().Set("X-Relay-Request-Id", "provider-id")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Set("X-Relay-Request-Id", "provider-id")
+		localError(w, http.StatusBadRequest)
+	}))
+	defer server.Close()
+	var early string
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+		if code == http.StatusEarlyHints {
+			early = header.Get("X-Relay-Request-Id")
+		}
+		return nil
+	}}), http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusBadRequest || early == "" || resp.Header.Get("X-Relay-Request-Id") != early {
+		t.Fatalf("status=%d early=%q final=%q", resp.StatusCode, early, resp.Header.Get("X-Relay-Request-Id"))
+	}
+}
+
+func TestTrailerCannotReplaceRelayID(t *testing.T) {
+	resp := &http.Response{Trailer: http.Header{"X-Relay-Request-Id": {"provider-value"}}, Body: io.NopCloser(strings.NewReader("body"))}
+	body := &cleanTrailers{ReadCloser: resp.Body, response: resp}
+	_, _ = io.ReadAll(body)
+	if resp.Trailer.Get("X-Relay-Request-Id") != "" {
+		t.Fatal("provider trailer retained")
+	}
+}
+
+func TestOAuthDoesNotForwardClientRelayID(t *testing.T) {
+	in := http.Header{"X-Relay-Request-Id": {"client-id"}}
+	out := outboundHeaders(in, &upstream{mode: authOAuth}, "Bearer token")
+	if got := out.Get("X-Relay-Request-Id"); got != "" {
+		t.Fatalf("relay ID forwarded: %q", got)
+	}
+}
+
+func TestCredentialUnavailableIsNotLocalBusy(t *testing.T) {
+	expires := time.Now().Add(-time.Hour)
+	file := writeFixture(t, "pi.json", `{"openai-codex-work":{"type":"oauth","access":"`+codexToken(t, expires)+`","refresh":"refresh","expires":`+strconv.FormatInt(expires.UnixMilli(), 10)+`,"accountId":"`+codexTestAccount+`"}}`, 0o600)
+	if err := os.WriteFile(file+".lock", []byte("occupied"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := LoadConfig(codexConfig(t, `{"mode":"codex_oauth","credential_file":"`+file+`","credential":"openai-codex-work"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	server := NewServer(config, slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(server.transport.CloseIdleConnections)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request(http.MethodPost, messagesPath, strings.Replace(planBody, testModel, "gpt", 1)))
+	if recorder.Code != http.StatusServiceUnavailable || recorder.Body.String() != string(planErrorBody(http.StatusServiceUnavailable)) {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	records := jsonRecords(t, &logs, "request")
+	if len(records) != 1 || records[0]["outcome"] != outcomeAuthFailure || records[0]["failure_origin"] != "credential" || records[0]["failure_cause"] != "unavailable" {
+		t.Fatalf("records=%v", records)
+	}
+	routes := server.Stats().Routes
+	if len(routes) != 1 || routes[0].Outcomes[outcomeAuthFailure] != 1 || routes[0].Outcomes[outcomeBusy] != 0 {
+		t.Fatalf("stats=%+v", routes)
+	}
+}
+
+func TestTransportCauses(t *testing.T) {
+	const privateDetail = "private"
+	const tlsCause = "tls"
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"redirect", errRedirectRejected, "redirect_rejected"},
+		{"upgrade", errUpgradeRejected, "upgrade_rejected"},
+		{"tls certificate", &tls.CertificateVerificationError{Err: errors.New(privateDetail)}, tlsCause},
+		{"tls authority", x509.UnknownAuthorityError{}, tlsCause},
+		{"tls record", tls.RecordHeaderError{}, tlsCause},
+		{"dns", &net.DNSError{Err: privateDetail, Name: privateDetail}, "dns"},
+		{"dial", &net.OpError{Op: reasonDial, Err: errors.New(privateDetail)}, reasonDial},
+		{"deadline", context.DeadlineExceeded, outcomeTimeout},
+		{"network timeout", &net.DNSError{Err: privateDetail, IsTimeout: true}, outcomeTimeout},
+		{"other error", errors.New(privateDetail), failureTransport},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := transportCause(fmt.Errorf("outer: %w", tc.err)); got != tc.want {
+				t.Fatalf("cause=%q want=%q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProviderErrorBodyAndEventCauses(t *testing.T) {
+	for _, tc := range []struct{ name, contentType, body, cause string }{
+		{"json", "application/json", `{"type":"error","error":{"type":"api_error"}}`, "error_body"},
+		{"sse", "text/event-stream", "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\"}}\n\n", "error_event"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, local, logs := observedRelay(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = io.WriteString(w, tc.body)
+			}, slog.LevelInfo)
+			resp, body := roundTrip(t, local.Client(), networkRequest(t, local.URL, messagesPath, testBody))
+			local.Close()
+			records := jsonRecords(t, logs, "request")
+			if resp.StatusCode != http.StatusOK || string(body) != tc.body || len(records) != 1 || records[0]["outcome"] != outcomeUpstreamErr || records[0]["failure_cause"] != tc.cause {
+				t.Fatalf("status=%d body=%q records=%v", resp.StatusCode, body, records)
+			}
+		})
+	}
+}
+
+func TestRetriedTokenCountKeepsInfoDetails(t *testing.T) {
+	for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
+		t.Run(level.String(), func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Request-Id", "provider-id")
+				_, _ = io.WriteString(w, `{"input_tokens":3}`)
+			}))
+			defer upstream.Close()
+			config := testConfig(t)
+			configureUpstream(t, config, upstream.URL, authNone, true)
+			config.models[testModel].upstream.attempts = 2
+			var logs bytes.Buffer
+			server := NewServer(config, slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: level})))
+			defer server.transport.CloseIdleConnections()
+			local := httptest.NewServer(server)
+			response, body := roundTrip(t, local.Client(), networkRequest(t, local.URL, countTokensPath, testBody))
+			local.Close()
+			records := jsonRecords(t, &logs, "request")
+			if response.StatusCode != http.StatusOK || string(body) != `{"input_tokens":3}` || len(records) != 1 || records[0]["level"] != testInfoLevel || records[0]["retries"] != 1.0 || records[0]["upstream_request_id"] != "provider-id" || records[0]["request_bytes"] == nil || records[0]["ttfb"] == nil {
+				t.Fatalf("status=%d body=%s records=%v", response.StatusCode, body, records)
+			}
+		})
+	}
+}
+
+type cancelReadConn struct {
+	net.Conn
+	reads   int
+	waiting chan struct{}
+}
+
+func (c *cancelReadConn) Read(p []byte) (int, error) {
+	c.reads++
+	if c.reads == 2 {
+		close(c.waiting)
+	}
+	return c.Conn.Read(p)
+}
+
+func TestPlanCancellationAfterProviderHeadersHasNoProviderCause(t *testing.T) {
+	dir := planRegistration(t, "test-token")
+	config, err := LoadConfig(configFixture(t, func(s string) string {
+		return strings.NewReplacer("http://127.0.0.1:12345/native/messages", planEndpoint, oauthFragment, `"mode":"chatgpt_plan","account_dir":"`+dir+`"`).Replace(s)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	server := NewServer(config, slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer server.transport.CloseIdleConnections()
+	waiting := make(chan struct{})
+	server.transport.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		client, peer := net.Pipe()
+		go func() {
+			defer func() { _ = peer.Close() }()
+			req, err := http.ReadRequest(bufio.NewReader(peer))
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, req.Body)
+			_, _ = io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+			<-ctx.Done()
+		}()
+		return &cancelReadConn{Conn: client, waiting: waiting}, nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	recorder := httptest.NewRecorder()
+	req := request(http.MethodPost, messagesPath, planBody).WithContext(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.ServeHTTP(recorder, req)
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider response was not read")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not finish")
+	}
+	records := jsonRecords(t, &logs, "request")
+	if recorder.Code != statusClientClosed || recorder.Body.String() != string(planErrorBody(statusClientClosed)) || len(records) != 1 || records[0]["outcome"] != outcomeClientClosed || records[0]["failure_origin"] != nil || records[0]["failure_cause"] != nil {
+		t.Fatalf("status=%d body=%s records=%v", recorder.Code, recorder.Body.String(), records)
 	}
 }

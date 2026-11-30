@@ -77,6 +77,12 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	}
 	if err != nil {
 		status := upstreamFailureStatus(r.Context(), err)
+		if r.Context().Err() == nil {
+			w.failureOrigin, w.failureCause = "credential", "unavailable"
+			if errors.Is(err, chatgpt.ErrLogin) || errors.Is(err, chatgpt.ErrCodexCredentials) {
+				w.failureCause = "invalid"
+			}
+		}
 		switch {
 		case errors.Is(err, chatgpt.ErrCodexCredentials):
 			w.category, _ = errorDetails(status)
@@ -118,6 +124,9 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	w.usage = &usageTap{}
 	resp, err := s.transport.RoundTrip(req)
 	if err != nil {
+		if r.Context().Err() == nil {
+			w.failureOrigin, w.failureCause = failureTransport, transportCause(err)
+		}
 		localError(w, upstreamFailureStatus(r.Context(), err))
 		return
 	}
@@ -127,6 +136,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if resp.StatusCode != http.StatusOK {
+		w.failureOrigin, w.failureCause = failureProvider, "http_status"
 		status := resp.StatusCode
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
@@ -141,13 +151,20 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	if route.upstream.mode != codexMode || contentType != "" {
 		media, _, mediaErr := mime.ParseMediaType(contentType)
 		if mediaErr != nil || media != "text/event-stream" {
+			w.failureOrigin, w.failureCause = failureProvider, "invalid_content_type"
 			planError(w, http.StatusBadGateway)
 			return
 		}
 	}
 	// The ChatGPT Codex backend streams SSE without a Content-Type header.
 	if err = writePlanEvents(r.Context(), w, resp.Body, id, body, converted, args.Stream, prefix); err != nil {
+		if r.Context().Err() == nil {
+			w.failureOrigin, w.failureCause = failureProvider, "invalid_stream"
+		}
 		if w.status == 0 {
+			if r.Context().Err() != nil {
+				w.category = apiError
+			}
 			planError(w, upstreamFailureStatus(r.Context(), err))
 			return
 		}
@@ -374,12 +391,15 @@ func writePlanFailure(w *responseSummary, event []byte) error {
 		return err
 	}
 	status := http.StatusBadGateway
+	w.failureOrigin, w.failureCause = failureProvider, "unknown_code"
 	for _, code := range []string{failure.Code, failure.Error.Code, failure.Response.Error.Code} {
 		switch code {
 		case "rate_limit_exceeded", "subscription_sharing_usage_limit_exceeded", "usage_limit_reached":
 			status = http.StatusTooManyRequests
+			w.failureCause = code
 		case "invalid_prompt", "invalid_request_error":
 			status = http.StatusBadRequest
+			w.failureCause = code
 		}
 	}
 	if w.status == 0 {
