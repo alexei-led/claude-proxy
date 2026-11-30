@@ -16,16 +16,19 @@ import (
 )
 
 type location struct {
-	config     string
-	executable string
-	directory  string
-	identity   string
-	socket     string
-	lock       string
-	log        string
+	config         string
+	executable     string
+	executableHash [32]byte
+	directory      string
+	profileID      string
+	identity       string // serving generation, not the fixed control identity
+	controlID      string
+	socket         string
+	lock           string
+	log            string
 }
 
-func locate(path string, config *relay.Config) (location, error) {
+func fixedLocation(path string) (location, error) {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return location{}, errors.New("cannot resolve selected configuration")
@@ -35,29 +38,6 @@ func locate(path string, config *relay.Config) (location, error) {
 		return location{}, errors.New("cannot resolve selected configuration")
 	}
 	absolute = filepath.Join(parent, filepath.Base(absolute))
-	executable, err := os.Executable()
-	if err != nil {
-		return location{}, errors.New("cannot identify installed executable")
-	}
-	executable, err = filepath.EvalSymlinks(executable)
-	if err != nil {
-		return location{}, errors.New("installed executable is unavailable")
-	}
-	// #nosec G304 -- Hash the current executable, never a network-selected path.
-	file, err := os.Open(executable)
-	if err != nil {
-		return location{}, errors.New("installed executable is unavailable")
-	}
-	hash := sha256.New()
-	_, err = io.Copy(hash, file)
-	_ = file.Close()
-	if err != nil {
-		return location{}, errors.New("cannot identify installed executable")
-	}
-	fingerprint := config.Fingerprint()
-	_, _ = hash.Write([]byte(absolute))
-	_, _ = hash.Write(fingerprint[:])
-	identity := hex.EncodeToString(hash.Sum(nil)[:16])
 	base := os.Getenv("XDG_RUNTIME_DIR")
 	if base == "" {
 		base, err = os.UserCacheDir()
@@ -72,11 +52,67 @@ func locate(path string, config *relay.Config) (location, error) {
 	if err := privateDirectory(directory); err != nil {
 		return location{}, err
 	}
-	socket := filepath.Join(directory, identity+".sock")
-	if len(socket) > 100 {
+	key := sha256.Sum256([]byte("fixed-endpoint-v1\x00" + absolute))
+	id := hex.EncodeToString(key[:16])
+	loc := location{config: absolute, directory: directory, profileID: id}.withControl(id)
+	if len(loc.socket) > 100 {
 		return location{}, errors.New("runtime path is too long; select a short XDG_RUNTIME_DIR")
 	}
-	return location{config: absolute, executable: executable, directory: directory, identity: identity, socket: socket, lock: filepath.Join(directory, identity+".lock"), log: filepath.Join(directory, identity+".log")}, nil
+	return loc, nil
+}
+
+func (loc location) withControl(id string) location {
+	loc.controlID = id
+	loc.socket = filepath.Join(loc.directory, id+".sock")
+	loc.lock = filepath.Join(loc.directory, id+".lock")
+	loc.log = filepath.Join(loc.directory, id+".log")
+	return loc
+}
+
+func locate(path string, config *relay.Config) (location, error) {
+	loc, err := fixedLocation(path)
+	if err != nil {
+		return location{}, err
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return location{}, errors.New("cannot identify installed executable")
+	}
+	loc.executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		return location{}, errors.New("installed executable is unavailable")
+	}
+	// #nosec G304 -- Hash the current executable, never a network-selected path.
+	file, err := os.Open(loc.executable)
+	if err != nil {
+		return location{}, errors.New("installed executable is unavailable")
+	}
+	hash := sha256.New()
+	_, err = io.Copy(hash, file)
+	_ = file.Close()
+	if err != nil {
+		return location{}, errors.New("cannot identify installed executable")
+	}
+	if config.ManagedFixedEndpoint() {
+		copy(loc.executableHash[:], hash.Sum(nil))
+		loc.identity = loc.fixedGeneration(config)
+		return loc, nil
+	}
+	// Keep the default generation name compatible with earlier releases.
+	fingerprint := config.Fingerprint()
+	_, _ = hash.Write([]byte(loc.config))
+	_, _ = hash.Write(fingerprint[:])
+	loc.identity = hex.EncodeToString(hash.Sum(nil)[:16])
+	return loc.withControl(loc.identity), nil
+}
+
+func (loc location) fixedGeneration(config *relay.Config) string {
+	hash := sha256.New()
+	_, _ = hash.Write(loc.executableHash[:])
+	_, _ = hash.Write([]byte(loc.controlID))
+	fingerprint := config.Fingerprint()
+	_, _ = hash.Write(fingerprint[:])
+	return hex.EncodeToString(hash.Sum(nil)[:16])
 }
 
 func privateDirectory(path string) error {

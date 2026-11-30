@@ -8,7 +8,8 @@ Shared managed brokers per canonical configuration and generation, separate for 
 - Close only after zero living registered clients and zero active forwarded requests for the idle window.
 - macOS uses kqueue process-exit watches; Linux checks process birth identity and exit state. Uncertain tracking keeps the broker alive.
 - No heartbeats or traffic-only inactivity detection. Detached clients must register separately.
-- Canonical config path, immutable config/credential snapshot and installed executable identify a generation. New launches use a new generation after upgrades; old sessions keep their original broker until exit.
+- Canonical config path, immutable config/credential snapshot and installed executable identify a generation. By default, new launches use a new generation after upgrades; old sessions keep their original broker until exit.
+- Fixed managed mode is opt-in. Its private registry is keyed by selected configuration path. Planned restart installs a compatible configuration in the running process while keeping the listener and leases; it refuses active requests. It does not replace the binary or recover a lost broker.
 - Private owned runtime directory, bounded control messages and logs, startup locking, readiness handshake, no credentials in arguments/logs/control replies.
 - `runtime.max_inflight`: default 8, bounded configurable limit. Test 32 before setting it in personal/work examples and chezmoi.
 - No provider retry/fallback/translation, login service, automatic package upgrade or cross-profile credential pooling.

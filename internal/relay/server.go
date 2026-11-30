@@ -39,6 +39,7 @@ type Server struct {
 	hasPlan           bool
 	lifecycle         sync.Mutex
 	draining          bool
+	lastRequestDone   time.Time
 	registeredClients int
 	trackingUncertain bool
 	catalog           []byte
@@ -113,7 +114,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case s.slots <- struct{}{}:
 		s.lifecycle.Unlock()
-		defer func() { s.lifecycle.Lock(); <-s.slots; s.lifecycle.Unlock() }()
+		defer func() {
+			s.lifecycle.Lock()
+			<-s.slots
+			if s.config.managedFixed {
+				s.lastRequestDone = time.Now()
+			}
+			s.lifecycle.Unlock()
+		}()
 	default:
 		s.lifecycle.Unlock()
 		localError(summary, http.StatusTooManyRequests)

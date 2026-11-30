@@ -87,6 +87,39 @@ func TestControlLoopWaitsForInFlightHandlers(t *testing.T) {
 	})
 }
 
+func TestBrokerRejectsRegistrationWhenProcessCannotBeWatched(t *testing.T) {
+	since := time.Now()
+	broker := broker{leases: make(map[int]lease), idleSince: since}
+	failed := func(int) (*processWatch, error) { return nil, syscall.EMFILE }
+	if result := broker.register(100, failed); result != "client_watch_failed" {
+		t.Errorf("registration result = %q, expected client_watch_failed", result)
+	}
+	if len(broker.leases) != 0 || broker.idleSince != since {
+		t.Fatal("failed registration changed the broker's leases or idle timer")
+	}
+}
+
+func TestFixedManagedBindRetriesWhileRetiringListenerReleasesPort(t *testing.T) {
+	_, config := fixedFixture(t, "personal", "dummy-local-key", "http://127.0.0.1:1")
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		want := &scriptedListener{}
+		got, err := listenManaged(t.Context(), config, func(_ context.Context, network, address string) (net.Listener, error) {
+			if network != "tcp4" || address != config.Listen() {
+				t.Fatalf("unexpected bind: %s %s", network, address)
+			}
+			attempts++
+			if attempts == 1 {
+				return nil, syscall.EADDRINUSE
+			}
+			return want, nil
+		})
+		if err != nil || got != want {
+			t.Fatalf("fixed endpoint did not retry the retiring listener: %v", err)
+		}
+	})
+}
+
 func TestBrokerObservesControlFailureAndClosesHTTPListener(t *testing.T) {
 	_, config := fixture(t, "0")
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
@@ -96,7 +129,9 @@ func TestBrokerObservesControlFailureAndClosesHTTPListener(t *testing.T) {
 	defer func() { _ = listener.Close() }()
 	control := &scriptedListener{steps: []acceptStep{{err: errors.New("terminal accept failure")}}}
 	server := relay.NewServer(config, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	err = serveBroker(t.Context(), config, server, control, listener, "test-generation", ModeManaged, nil, nil)
+	const generation = "control-failure-generation"
+	loc := location{identity: generation, controlID: generation}
+	err = serveBroker(t.Context(), config, server, control, listener, loc, ModeManaged, nil, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "managed control listener failed") {
 		t.Fatalf("terminal control failure was not propagated: %v", err)
 	}

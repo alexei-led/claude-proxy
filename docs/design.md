@@ -1,6 +1,6 @@
 # Architecture
 
-claude-proxy serves one immutable local profile per process. It can run in the foreground or as a launcher-managed broker.
+claude-proxy serves one local profile per process from an immutable snapshot. It can run in the foreground or as a launcher-managed broker.
 It forwards native Anthropic requests to explicitly configured upstreams. An opt-in ChatGPT route converts Messages and Responses inside the same process. The CLIProxyAPI dependency supplies the translators only. Listener lifecycle, authentication, model selection and transport limits remain under the existing broker and router.
 Model selection stays with the client or model-router.
 
@@ -20,12 +20,12 @@ See [verification](verification.md) for evidence and open acceptance gates.
 | D6  | Exact native model IDs, with no proxy aliases or model rewriting                                                |
 | D7  | No provider fallback; optional retry only of 503/529 answers and failed dials                                   |
 | D8  | Loopback listener and a separate local access token                                                             |
-| D9  | Explicit launcher-managed startup or manual operation; no login service or hot reload                           |
+| D9  | Explicit startup and fixed-mode configuration reload; no login service or automatic reload                      |
 | D10 | Process-local client configuration; a reused Codex/Pi grant is written only by a refresh under the owner's lock |
 
 The relay owns exact routing and admission. The ChatGPT adapter uses a pinned translator SDK.
 `run` discovers or starts a private managed broker and registers the client process before exec. `connect` attaches to an already started foreground server. Matching foreground servers are also discoverable by `run`; a repeated manual start reports an existing server without changing its mode.
-The managed generation snapshots only the selected configuration and referenced credentials. The attach-only `connect` reader still opens only that configuration and its local token.
+The managed generation snapshots only the selected configuration and referenced credentials. In opt-in fixed mode, the private control socket and lifecycle lock are keyed by canonical configuration path. An explicit restart checks compatibility before replacing the relay snapshot at the request gate. The broker holds the same listener, HTTP server and process watches. It never opens a port ownership gap for clients that retain their token. The attach-only `connect` reader still opens only the selected configuration and its local token.
 Claude Code owns the native Anthropic login. A ChatGPT plan route is authorized explicitly by `codex-login`, or it reuses an existing Codex CLI or Pi credential. Both renew with the credential owner's write lock, shared by broker generations; a rotation the owner persisted first is reused.
 It does not execute tools or add missing provider capabilities.
 

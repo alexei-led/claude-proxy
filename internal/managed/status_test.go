@@ -16,7 +16,7 @@ func TestStatusDoesNotClaimOlderOrManualServersAreStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = listener.Close() }()
-	_, err = Status(t.Context(), path, config)
+	_, err = Status(t.Context(), path)
 	if err == nil {
 		t.Fatal("unregistered listener was reported as a verified matching proxy")
 	}
@@ -41,8 +41,8 @@ func TestStatusDoesNotClaimOlderOrManualServersAreStopped(t *testing.T) {
 
 func TestMissingRegistrationWithoutAConfiguredListenerIsStillGenerationScoped(t *testing.T) {
 	privateRuntime(t)
-	path, config := manualFixture(t)
-	_, err := Status(t.Context(), path, config)
+	path, _ := manualFixture(t)
+	_, err := Status(t.Context(), path)
 	if err == nil || !strings.Contains(err.Error(), "no matching registration") || !strings.Contains(err.Error(), "other generations may use different ports") {
 		t.Fatalf("ambiguous missing-registration status: %v", err)
 	}

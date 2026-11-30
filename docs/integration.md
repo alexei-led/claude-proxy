@@ -192,7 +192,7 @@ claude-proxy run --config "$proxy_config" -- claude --model 'deepseek-flash[1m]'
 
 The first session starts its broker if none is registered; later sessions with the same configuration and executable reuse it. A matching registered manual server is reused too, without enabling automatic shutdown. Personal and work configurations remain separate. Agents waiting for input or tools keep their registration. Five minutes after all clients and requests finish, the example broker exits.
 
-A Homebrew upgrade is used by the next new session. Existing sessions keep their old generation until they exit. This does not run package upgrades automatically. Managed policy still applies and saved OAuth is unchanged.
+In the default mode, a Homebrew upgrade is used by the next new session. Existing sessions keep their old generation until they exit. This does not run package upgrades automatically. Managed policy still applies and saved OAuth is unchanged.
 
 Inspect or stop the current generation without starting one:
 
@@ -202,6 +202,23 @@ claude-proxy stop --config "$proxy_config"
 ```
 
 Stop refuses if clients or requests remain. Detached clients need their own registration; automatic process discovery is not supported.
+
+### Opt-in fixed managed endpoint
+
+Use this mode if you need the same managed client to survive a planned configuration change. Set `"managed_fixed_endpoint": true` in the configuration's `runtime` object. Give personal and work separate `listen` ports and local tokens. Start with `run` as above. Clients already using an ephemeral port must relaunch once to move to the fixed endpoint.
+
+1. Wait until no request is active. Leave registered clients open.
+2. Edit the configuration or static provider keys. Keep the fixed setting, profile, address, local token, router provider, model IDs and [request compatibility](configuration.md#fixed-managed-endpoint-and-planned-restart).
+3. Validate and apply the edit:
+
+   ```sh
+   claude-proxy --config "$proxy_config" --check
+   claude-proxy restart --config "$proxy_config"
+   ```
+
+4. After `restart` returns broker information successfully, send the next request from the same client. If restart reports an active request, wait for that request to finish or cancel it in the client before trying again. The broker does not replay it. If restart refuses the edit, `status` still reports the serving snapshot. If the control connection fails during restart, check `status` before trying again.
+
+This command is only an in-process configuration reload. It holds the listener open and does not replace the binary, recover a crashed broker or resume an interrupted stream. To change the binary, local token or fixed address, exit all clients before stopping the broker and relaunch them with `run` after the change. If the broker dies or its ownership cannot be verified, do not send the retained token to that address from an old client. A listening port alone is not proof of ownership. `connect` does not register a process or verify broker ownership; use `run` for this procedure.
 
 ### Manual server alternative
 
@@ -284,8 +301,8 @@ File checks are a startup diagnostic, not a sandbox against another same-user wr
 On macOS, `run` and `connect` check Claude Code managed preferences before starting a broker or sending the catalog request.
 The per-user `com.anthropic.claudecode.plist` in `/Library/Managed Preferences/<user>/` takes precedence over the device copy in `/Library/Managed Preferences/`.
 Only a missing per-user file permits the device fallback. An unreadable or invalid authoritative file stops the launch.
-The check looks only at `env.ANTHROPIC_BASE_URL`. A set value stops `run` because a managed broker can choose its port at startup.
-For `connect`, a set value must match the configured proxy URL exactly. An empty value is not a match.
+The check looks only at `env.ANTHROPIC_BASE_URL`. A set value stops an ephemeral `run` because the broker chooses its port at startup.
+For a fixed-endpoint `run` or for `connect`, a set value must match the configured proxy URL exactly. An empty value is not a match.
 If the check stops launch, ask your macOS administrator to review the managed preferences and approve the proxy route.
 The helper does not change managed preferences or show their values.
 
@@ -385,7 +402,7 @@ For an already running session, run `status` before and after an approved test t
 claude-proxy status --config "$proxy_config"
 ```
 
-Compare `stats.since` to make sure that both snapshots show the same server start.
+Compare `stats.since` to make sure both snapshots cover the same server start or fixed-endpoint restart.
 Use `stats.active_requests` to check for requests still in progress. `stats.routes[].requests` counts completed requests for that route.
 
 - No increase for `stats.routes[]` entries with `path: "messages"`, after requests finish, means no Messages request completed on this proxy in that interval.

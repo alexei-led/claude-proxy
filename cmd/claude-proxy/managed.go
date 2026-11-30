@@ -18,6 +18,7 @@ import (
 const (
 	commandStatus        = "status"
 	commandStop          = "stop"
+	commandRestart       = "restart"
 	commandManagedStart  = "managed-start"
 	commandManagedBroker = "managed-broker"
 )
@@ -44,8 +45,12 @@ func managedRun(ctx context.Context, args []string, preflight launchPreflight) e
 	if err != nil {
 		return errors.New("client executable is unavailable")
 	}
-	// A new managed broker chooses its loopback port during startup.
-	if err := preflight(ctx, command, ""); err != nil {
+	// Only fixed mode knows its loopback port before startup.
+	var expectedBaseURL string
+	if config.ManagedFixedEndpoint() {
+		expectedBaseURL = "http://" + config.Listen()
+	}
+	if err := preflight(ctx, command, expectedBaseURL); err != nil {
 		return err
 	}
 	info, err := managed.Ensure(ctx, *path, config)
@@ -89,16 +94,16 @@ func managedCommand(ctx context.Context, operation string, args []string) error 
 			return errors.New("managed generation identity is required")
 		}
 		return managed.Serve(ctx, *path, *identity)
-	case commandStatus, commandStop:
-		config, err := relay.LoadConfig(*path)
-		if err != nil {
-			return err
-		}
+	case commandStatus, commandStop, commandRestart:
 		var info managed.Info
-		if operation == commandStop {
-			info, err = managed.Stop(ctx, *path, config)
-		} else {
-			info, err = managed.Status(ctx, *path, config)
+		var err error
+		switch operation {
+		case commandStop:
+			info, err = managed.Stop(ctx, *path)
+		case commandRestart:
+			info, err = managed.Restart(ctx, *path)
+		default:
+			info, err = managed.Status(ctx, *path)
 		}
 		if err != nil {
 			return err

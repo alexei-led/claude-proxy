@@ -133,7 +133,7 @@ func TestConnectClaudeManagedPreferencesBeforeCatalog(t *testing.T) {
 		_, _ = io.WriteString(w, `{"data":[{"id":"native"}]}`)
 	}))
 	defer server.Close()
-	path := writeClaudePreflightConfig(t, strings.TrimPrefix(server.URL, "http://"))
+	path := writeClaudePreflightConfig(t, strings.TrimPrefix(server.URL, "http://"), false)
 	args := []string{configFlag, path, "--", testClientName}
 	preflight := fixtureClaudeLaunchPreflight(t, server.URL, managedEndpointFixture)
 	environment, command, err := prepareConnect(t.Context(), args, nil, preflight)
@@ -155,7 +155,7 @@ func TestManagedRunClaudeManagedPreferencesBeforeStartup(t *testing.T) {
 	for _, name := range []string{baseURLEnv, customHeadersEnv, "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"} {
 		t.Setenv(name, "")
 	}
-	path := writeClaudePreflightConfig(t, "127.0.0.1:43172")
+	const address = "127.0.0.1:43172"
 	command := filepath.Join(t.TempDir(), testClientName)
 	if err := os.WriteFile(command, []byte("#!/bin/sh\nexit 99\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -164,9 +164,21 @@ func TestManagedRunClaudeManagedPreferencesBeforeStartup(t *testing.T) {
 	if err := os.Chmod(command, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	preflight := fixtureClaudeLaunchPreflight(t, "", managedEndpointFixture)
-	if err := managedRun(t.Context(), []string{configFlag, path, "--", command}, preflight); !errors.Is(err, errManagedClaudeOverride) {
-		t.Fatalf("error = %v, want %v", err, errManagedClaudeOverride)
+	for _, tc := range []struct {
+		name  string
+		fixed bool
+		url   string
+	}{
+		{name: "ephemeral"},
+		{name: "fixed", fixed: true, url: "http://" + address},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeClaudePreflightConfig(t, address, tc.fixed)
+			preflight := fixtureClaudeLaunchPreflight(t, tc.url, managedEndpointFixture)
+			if err := managedRun(t.Context(), []string{configFlag, path, "--", command}, preflight); !errors.Is(err, errManagedClaudeOverride) {
+				t.Fatalf("error = %v, want %v", err, errManagedClaudeOverride)
+			}
+		})
 	}
 }
 
@@ -187,14 +199,14 @@ func fixtureClaudeLaunchPreflight(t *testing.T, wantURL, fixture string) launchP
 	}
 }
 
-func writeClaudePreflightConfig(t *testing.T, address string) string {
+func writeClaudePreflightConfig(t *testing.T, address string, fixed bool) string {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "access"), []byte(testLocalKey), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "config.json")
-	config := fmt.Sprintf(`{"version":1,"profile":"work","listen":%q,"access_token_file":"access","upstreams":{"native":{"messages_url":"https://example.invalid/v1/messages","auth":{"mode":"oauth_passthrough"}}},"models":{"native":{"upstream":"native"}}}`, address)
+	config := fmt.Sprintf(`{"version":1,"profile":"work","listen":%q,"access_token_file":"access","upstreams":{"native":{"messages_url":"https://example.invalid/v1/messages","auth":{"mode":"oauth_passthrough"}}},"models":{"native":{"upstream":"native"}},"runtime":{"managed_fixed_endpoint":%t}}`, address, fixed)
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
