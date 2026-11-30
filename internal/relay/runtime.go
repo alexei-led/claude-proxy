@@ -69,6 +69,24 @@ func (c *Config) ResponseHeaderWait() time.Duration {
 	return c.headerWait
 }
 
+// ManagedFixedEndpoint opts into binding the configured address in managed mode.
+func (c *Config) ManagedFixedEndpoint() bool { return c.managedFixed }
+
+// CompatibleManagedReload reports whether next preserves the fixed endpoint's client contract.
+func (c *Config) CompatibleManagedReload(next *Config) bool {
+	if !next.managedFixed || c.listen != next.listen || c.profile != next.profile || !sameSecret(c.token, next.token) || c.routerProvider != next.routerProvider {
+		return false
+	}
+	for id, model := range c.models {
+		candidate, ok := next.models[id]
+		if !ok || (model.upstream.count != nil && candidate.upstream.count == nil) ||
+			(model.upstream.mode != authOAuth && candidate.upstream.mode == authOAuth) {
+			return false
+		}
+	}
+	return true
+}
+
 // IdleTimeout returns the managed broker's zero-session timeout.
 func (c *Config) IdleTimeout() time.Duration { return c.idleTimeout }
 
@@ -109,6 +127,20 @@ func (s *Server) ActiveRequests() int {
 func (s *Server) BeginDrainIfIdle() bool {
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
+	return s.beginDrainIfIdle()
+}
+
+// BeginDrainAfterIdle also accounts for requests completed between broker polls.
+func (s *Server) BeginDrainAfterIdle(now, since time.Time, idle time.Duration) bool {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	if s.lastRequestDone.After(since) {
+		since = s.lastRequestDone
+	}
+	return now.Sub(since) >= idle && s.beginDrainIfIdle()
+}
+
+func (s *Server) beginDrainIfIdle() bool {
 	if len(s.slots) != 0 {
 		return false
 	}

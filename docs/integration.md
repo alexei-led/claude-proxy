@@ -192,7 +192,7 @@ claude-proxy run --config "$proxy_config" -- claude --model 'deepseek-flash[1m]'
 
 The first session starts its broker if none is registered; later sessions with the same configuration and executable reuse it. A matching registered manual server is reused too, without enabling automatic shutdown. Personal and work configurations remain separate. Agents waiting for input or tools keep their registration. Five minutes after all clients and requests finish, the example broker exits.
 
-A Homebrew upgrade is used by the next new session. Existing sessions keep their old generation until they exit. This does not run package upgrades automatically. Managed policy still applies and saved OAuth is unchanged.
+In the default mode, a Homebrew upgrade is used by the next new session. Existing sessions keep their old generation until they exit. This does not run package upgrades automatically. Managed policy still applies and saved OAuth is unchanged.
 
 Inspect or stop the current generation without starting one:
 
@@ -202,6 +202,23 @@ claude-proxy stop --config "$proxy_config"
 ```
 
 Stop refuses if clients or requests remain. Detached clients need their own registration; automatic process discovery is not supported.
+
+### Opt-in fixed managed endpoint
+
+Use this mode if you need the same managed client to survive a planned configuration change. Set `"managed_fixed_endpoint": true` in the configuration's `runtime` object. Give personal and work separate `listen` ports and local tokens. Start with `run` as above. Clients already using an ephemeral port must relaunch once to move to the fixed endpoint.
+
+1. Wait until no request is active. Leave registered clients open.
+2. Edit the configuration or static provider keys. Keep the fixed setting, profile, address, local token, router provider, model IDs and [request compatibility](configuration.md#fixed-managed-endpoint-and-planned-restart).
+3. Validate and apply the edit:
+
+   ```sh
+   claude-proxy --config "$proxy_config" --check
+   claude-proxy restart --config "$proxy_config"
+   ```
+
+4. After `restart` returns broker information successfully, send the next request from the same client. If restart reports an active request, wait for that request to finish or cancel it in the client before trying again. The broker does not replay it. If restart refuses the edit, `status` still reports the serving snapshot. If the control connection fails during restart, check `status` before trying again.
+
+This command is only an in-process configuration reload. It holds the listener open and does not replace the binary, recover a crashed broker or resume an interrupted stream. To change the binary, local token or fixed address, exit all clients before stopping the broker and relaunch them with `run` after the change. If the broker dies or its ownership cannot be verified, do not send the retained token to that address from an old client. A listening port alone is not proof of ownership. `connect` does not register a process or verify broker ownership; use `run` for this procedure.
 
 ### Manual server alternative
 

@@ -16,28 +16,35 @@ import (
 	"github.com/alexei-led/claude-proxy/internal/relay"
 )
 
-var errNoRegistration = errors.New("no matching proxy registration")
+var (
+	errNoRegistration   = errors.New("no matching proxy registration")
+	errSnapshotMismatch = errors.New("configuration or executable differs from the serving fixed endpoint; use restart for compatible configuration edits")
+	errClientWatch      = errors.New("cannot track the client process; it was not registered")
+)
 
 const (
-	operationRegister = "register"
-	operationStatus   = "status"
-	operationStop     = "stop"
+	operationRegister        = "register"
+	operationStatus          = "status"
+	operationStop            = "stop"
+	operationRestart         = "restart"
+	controlClientWatchFailed = "client_watch_failed"
 	// ModeManaged identifies a launcher-owned server eligible for idle shutdown.
 	ModeManaged = "managed"
 	// ModeManual identifies an explicitly owned foreground server.
 	ModeManual = "manual"
 )
 
-// Info reports one current-generation broker without credentials.
+// Info reports the serving broker and relay generation without credentials.
 type Info struct {
-	Mode      string `json:"mode"`
-	Address   string `json:"address"`
-	Identity  string `json:"identity"`
-	Version   string `json:"version"`
-	PID       int    `json:"pid"`
-	Sessions  int    `json:"sessions"`
-	Requests  int    `json:"requests"`
-	Uncertain bool   `json:"tracking_uncertain"`
+	Mode          string `json:"mode"`
+	Address       string `json:"address"`
+	Identity      string `json:"identity"`
+	Version       string `json:"version"`
+	PID           int    `json:"pid"`
+	Sessions      int    `json:"sessions"`
+	Requests      int    `json:"requests"`
+	Uncertain     bool   `json:"tracking_uncertain"`
+	FixedEndpoint bool   `json:"fixed_endpoint,omitempty"`
 	// Stats is present only in status replies.
 	Stats *relay.Stats `json:"stats,omitempty"`
 }
@@ -46,14 +53,16 @@ type Info struct {
 const maxControlReply = 1 << 20
 
 type request struct {
-	Operation string `json:"operation"`
-	Identity  string `json:"identity"`
-	PID       int    `json:"pid"`
+	Operation  string `json:"operation"`
+	Identity   string `json:"identity"`
+	PID        int    `json:"pid"`
+	Generation string `json:"generation,omitempty"`
 }
 
 type response struct {
 	Info
-	Error string `json:"error,omitempty"`
+	ControlID string `json:"control_id,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // Ensure starts or reuses a matching broker and registers this process before exec.
@@ -64,15 +73,15 @@ func Ensure(ctx context.Context, path string, config *relay.Config) (Info, error
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	lock, err := acquire(ctx, loc.lock)
+	unlock, err := lockStartup(ctx, loc)
 	if err != nil {
 		return Info{}, err
 	}
-	defer func() { _ = lock.Close() }()
+	defer unlock()
 	for {
-		info, err := exchange(ctx, loc, request{Operation: operationRegister, PID: os.Getpid()})
-		if err == nil {
-			return info, nil
+		info, err := exchangeForLaunch(ctx, loc, operationRegister)
+		if err == nil || errors.Is(err, errSnapshotMismatch) || errors.Is(err, errClientWatch) {
+			return info, err
 		}
 		// Only a refused or missing socket is stale. A slow or busy broker
 		// must keep its socket, so wait for it under the startup deadline.
@@ -99,14 +108,43 @@ func Ensure(ctx context.Context, path string, config *relay.Config) (Info, error
 
 func waitForBroker(ctx context.Context, loc location) (Info, error) {
 	for {
-		info, err := exchange(ctx, loc, request{Operation: operationRegister, PID: os.Getpid()})
-		if err == nil {
-			return info, nil
+		info, err := exchange(ctx, loc, request{Operation: operationRegister, PID: os.Getpid(), Generation: loc.identity})
+		if err == nil || errors.Is(err, errSnapshotMismatch) || errors.Is(err, errClientWatch) {
+			return info, err
 		}
 		if err := pause(ctx, 25*time.Millisecond); err != nil {
 			return Info{}, errors.New("managed proxy did not become ready; inspect its private runtime log")
 		}
 	}
+}
+
+// The stable lock serializes fixed launches and restart, including launches
+// that see an edit disabling fixed mode. Keep the default generation lock too.
+func lockStartup(ctx context.Context, loc location) (func(), error) {
+	lock, err := acquire(ctx, loc.withControl(loc.profileID).lock)
+	if err != nil {
+		return nil, err
+	}
+	if loc.controlID == loc.profileID {
+		return func() { _ = lock.Close() }, nil
+	}
+	generationLock, err := acquire(ctx, loc.lock)
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return func() { _ = generationLock.Close(); _ = lock.Close() }, nil
+}
+
+func exchangeForLaunch(ctx context.Context, loc location, operation string) (Info, error) {
+	message := request{Operation: operation, PID: os.Getpid(), Generation: loc.identity}
+	if loc.controlID != loc.profileID {
+		info, err := exchange(ctx, loc.withControl(loc.profileID), message)
+		if !errors.Is(err, errNoRegistration) {
+			return info, err
+		}
+	}
+	return exchange(ctx, loc, message)
 }
 
 func exchange(ctx context.Context, loc location, message request) (Info, error) {
@@ -119,12 +157,12 @@ func exchange(ctx context.Context, loc location, message request) (Info, error) 
 		return Info{}, errors.New("proxy control connection is unavailable")
 	}
 	defer func() { _ = connection.Close() }()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(controlTimeout)
 	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
 		deadline = end
 	}
 	_ = connection.SetDeadline(deadline)
-	message.Identity = loc.identity
+	message.Identity = loc.controlID
 	if err := json.NewEncoder(connection).Encode(message); err != nil {
 		return Info{}, errors.New("managed proxy control request failed")
 	}
@@ -132,8 +170,18 @@ func exchange(ctx context.Context, loc location, message request) (Info, error) 
 	if err := json.NewDecoder(io.LimitReader(connection, maxControlReply)).Decode(&reply); err != nil {
 		return Info{}, errors.New("invalid managed proxy control response")
 	}
-	if reply.Error != "" || reply.Identity != loc.identity {
-		return Info{}, errors.New("managed proxy rejected the control request")
+	if loc.controlID == loc.profileID {
+		if !reply.FixedEndpoint || reply.ControlID != loc.controlID {
+			return Info{}, errors.New("invalid fixed endpoint registration")
+		}
+	} else if reply.Identity != loc.identity {
+		return Info{}, errors.New("invalid managed proxy generation")
+	}
+	if reply.Error != "" {
+		return Info{}, controlError(reply.Error)
+	}
+	if message.Generation != "" && reply.Identity != message.Generation {
+		return Info{}, errSnapshotMismatch
 	}
 	host, port, err := net.SplitHostPort(reply.Address)
 	number, parseErr := strconv.Atoi(port)
@@ -171,13 +219,9 @@ func brokerEnvironment() []string {
 	return result
 }
 
-// Status returns the current generation without starting a process.
-func Status(ctx context.Context, path string, config *relay.Config) (Info, error) {
-	loc, err := locate(path, config)
-	if err != nil {
-		return Info{}, err
-	}
-	info, err := exchange(ctx, loc, request{Operation: operationStatus})
+// Status returns the serving fixed endpoint or current default generation.
+func Status(ctx context.Context, path string) (Info, error) {
+	info, config, err := inspect(ctx, path, operationStatus)
 	if !errors.Is(err, errNoRegistration) {
 		return info, err
 	}
@@ -196,11 +240,33 @@ func Status(ctx context.Context, path string, config *relay.Config) (Info, error
 	return Info{}, fmt.Errorf("no matching registration for selected config and installed %s; configured address %s could not be reached; other generations may use different ports", buildVersion(), config.Listen())
 }
 
-// Stop closes an idle current-generation broker; active clients are never interrupted.
-func Stop(ctx context.Context, path string, config *relay.Config) (Info, error) {
-	loc, err := locate(path, config)
+// Stop closes an idle broker; active clients are never interrupted.
+func Stop(ctx context.Context, path string) (Info, error) {
+	info, _, err := inspect(ctx, path, operationStop)
+	return info, err
+}
+
+func inspect(ctx context.Context, path, operation string) (Info, *relay.Config, error) {
+	loc, err := fixedLocation(path)
 	if err != nil {
-		return Info{}, err
+		return Info{}, nil, err
 	}
-	return exchange(ctx, loc, request{Operation: operationStop})
+	message := request{Operation: operation}
+	info, err := exchange(ctx, loc, message)
+	if !errors.Is(err, errNoRegistration) {
+		return info, nil, err
+	}
+	config, err := relay.LoadConfig(loc.config)
+	if err != nil {
+		return Info{}, nil, err
+	}
+	if config.ManagedFixedEndpoint() {
+		return Info{}, config, errNoRegistration
+	}
+	loc, err = locate(loc.config, config)
+	if err != nil {
+		return Info{}, nil, err
+	}
+	info, err = exchange(ctx, loc, message)
+	return info, config, err
 }
