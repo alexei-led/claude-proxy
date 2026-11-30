@@ -42,6 +42,7 @@ type authConfig struct {
 	CredentialFile string `json:"credential_file,omitempty"`
 	Credential     string `json:"credential,omitempty"`
 	CodexHome      string `json:"codex_home,omitempty"`
+	GatewayBaseURL string `json:"gateway_base_url,omitempty"`
 }
 type retryConfig struct {
 	MaxAttempts int `json:"max_attempts"`
@@ -75,14 +76,15 @@ type fileConfig struct {
 	Models          map[string]modelConfig    `json:"models"`
 }
 type upstream struct {
-	valarFile  string
-	accountDir string
-	codex      *chatgpt.CodexSource
-	messages   *url.URL
-	count      *url.URL
-	mode       string
-	key        string
-	attempts   int // total tries per request; 0 or 1 means no retry
+	valarFile    string
+	valarGateway bool
+	accountDir   string
+	codex        *chatgpt.CodexSource
+	messages     *url.URL
+	count        *url.URL
+	mode         string
+	key          string
+	attempts     int // total tries per request; 0 or 1 means no retry
 }
 type model struct {
 	upstreamModel string
@@ -199,6 +201,9 @@ func compileUpstream(configPath string, entry upstreamConfig) (*upstream, error)
 	if route.mode != codexMode && (entry.Auth.CredentialFile != "" || entry.Auth.Credential != "" || entry.Auth.CodexHome != "") {
 		return nil, errors.New("credential_file, credential and codex_home require codex_oauth")
 	}
+	if route.mode != authValarSSO && entry.Auth.GatewayBaseURL != "" {
+		return nil, errors.New("gateway_base_url requires valar_sso")
+	}
 	switch route.mode {
 	case planMode:
 		route.accountDir, err = planAccountDir(configPath, entry, attempts)
@@ -206,6 +211,7 @@ func compileUpstream(configPath string, entry upstreamConfig) (*upstream, error)
 		route.codex, err = codexSource(configPath, entry, attempts)
 	case authValarSSO:
 		route.valarFile, err = valarConfigPath(configPath, entry)
+		route.valarGateway = entry.Auth.GatewayBaseURL != ""
 	case authOAuth, authNone:
 		if entry.Auth.KeyFile != "" {
 			return nil, errors.New("auth mode forbids a key file")
@@ -313,6 +319,15 @@ func readConfig(path string) (fileConfig, error) {
 	var raw fileConfig
 	if err = json.Unmarshal(body, &raw); err != nil {
 		return fileConfig{}, errors.New("invalid configuration schema")
+	}
+	for _, entry := range raw.Upstreams {
+		if entry.Auth.GatewayBaseURL != "" {
+			privateBody, privateErr := readPrivate(path, true, maxConfigBytes)
+			if privateErr != nil || !bytes.Equal(body, privateBody) {
+				return fileConfig{}, errors.New("gateway configuration must be private")
+			}
+			break
+		}
 	}
 	if raw.Version != 1 || (raw.Profile != personalProfile && raw.Profile != workProfile) {
 		return fileConfig{}, errors.New("unsupported configuration version or profile")
@@ -445,7 +460,7 @@ func validateConfigJSON(body []byte) error {
 			}
 		}
 		auth, isAuth := entry["auth"].(map[string]any)
-		if !isAuth || !onlyFields(auth, "mode", "key_file", "account_dir", "credential_file", "credential", "codex_home") {
+		if !isAuth || !onlyFields(auth, "mode", "key_file", "account_dir", "credential_file", "credential", "codex_home", "gateway_base_url") {
 			return errors.New("unknown authentication fields")
 		}
 	}
