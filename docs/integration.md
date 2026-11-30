@@ -297,8 +297,21 @@ Remove conflicting base URLs, cloud-backend flags, explicit OAuth-token override
 Direct API-key environment overrides are removed only from the child.
 The helper rejects connection/profile and API-key-helper overrides found in explicit `--settings` arguments.
 File checks are a startup diagnostic, not a sandbox against another same-user writer changing the file later.
-Resolve user, project and managed overrides yourself; the helper does not bypass policy or certify the client's effective settings.
-Confirm the actual route during acceptance.
+
+On macOS, `run` and `connect` check Claude Code managed preferences before starting a broker or sending the catalog request.
+The per-user `com.anthropic.claudecode.plist` in `/Library/Managed Preferences/<user>/` takes precedence over the device copy in `/Library/Managed Preferences/`.
+Only a missing per-user file permits the device fallback. An unreadable or invalid authoritative file stops the launch.
+The check looks only at `env.ANTHROPIC_BASE_URL`. A set value stops an ephemeral `run` because the broker chooses its port at startup.
+For a fixed-endpoint `run` or for `connect`, a set value must match the configured proxy URL exactly. An empty value is not a match.
+If the check stops launch, ask your macOS administrator to review the managed preferences and approve the proxy route.
+The helper does not change managed preferences or show their values.
+
+The macOS check recognizes `claude` (including paths ending in `/claude`) and versioned executables in `.local/share/claude/versions/`.
+It also recognizes `node` or `bun` followed by a path to `@anthropic-ai/claude-code/cli-wrapper.cjs` or `@anthropic-ai/claude-code/cli.js`.
+The script path can follow `--`. The check does not interpret other interpreter options.
+It does not inspect shell commands, aliases, renamed executables or package runners. Other clients and operating systems skip this check.
+The check does not certify the client's effective settings. Review other user, project and managed overrides with the administrator.
+Make sure that the actual route is correct during acceptance.
 
 For manual process-local setup without the helper:
 
@@ -376,6 +389,31 @@ CAUTION: Rollback cannot retract history already sent or provider charges alread
 | No matching registration           | The installed binary checks its own generation. Older/manual servers may still be alive; an occupied configured address is not verified as the same proxy. Restart an old manual server only when its clients can be interrupted. |
 | Connection failure                 | Examine the endpoint, system TLS trust and network access                                           |
 | Uncertain savings                  | Do not treat router estimates as provider invoices                                                  |
+
+### Catalog works, but the conversation stalls
+
+The catalog request checks the local connection. It does not show where Claude Code sends Messages requests.
+Claude Code 2.1.332 on macOS can use a managed base URL instead of the URL from the launcher.
+If the launcher reports a managed preference error, do not bypass the policy. Ask your macOS administrator to review it.
+
+For an already running session, run `status` before and after an approved test turn:
+
+```sh
+claude-proxy status --config "$proxy_config"
+```
+
+Compare `stats.since` to make sure both snapshots cover the same server start or fixed-endpoint restart.
+Use `stats.active_requests` to check for requests still in progress. `stats.routes[].requests` counts completed requests for that route.
+
+- No increase for `stats.routes[]` entries with `path: "messages"`, after requests finish, means no Messages request completed on this proxy in that interval.
+  A catalog or token-count request does not count. Check the client route and managed preferences before investigating upstreams.
+- An increase for `messages` means a request reached this proxy. Concurrent sessions also contribute to the counts.
+  To investigate a failure, use `outcomes` and the request completion record.
+  An `upstream_broken` outcome means a response broke after headers. An `upstream_error` outcome can include a stream `error` event.
+  Either can have HTTP status `200`. See [request records](configuration.md#request-records) for `failure_origin`, `failure_cause` and `error_type`.
+
+If the client provides `X-Relay-Request-Id`, find `relay_request_id` in the proxy log at a level that includes request records.
+For support, share only the necessary counts, outcome and relay request ID. Do not share plist contents, endpoint values, credentials or conversation data.
 
 All local HTTP statuses are in the [reference](configuration.md#local-errors).
 Development commands are in [CONTRIBUTING](../CONTRIBUTING.md#build-and-tests).

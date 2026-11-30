@@ -65,7 +65,7 @@ func run(ctx context.Context, args []string, logger *slog.Logger, level *slog.Le
 		case "connect":
 			return connect(ctx, args[1:])
 		case "run":
-			return managedRun(ctx, args[1:])
+			return managedRun(ctx, args[1:], preflightClaudeLaunch)
 		case commandManagedStart, commandManagedBroker, commandStatus, commandStop, commandRestart:
 			return managedCommand(ctx, args[0], args[1:])
 		}

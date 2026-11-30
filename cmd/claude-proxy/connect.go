@@ -26,7 +26,7 @@ const (
 )
 
 func connect(ctx context.Context, args []string) error {
-	environment, command, err := prepareConnect(ctx, args, os.Environ())
+	environment, command, err := prepareConnect(ctx, args, os.Environ(), preflightClaudeLaunch)
 	if err != nil {
 		return err
 	}
@@ -41,7 +41,7 @@ func connect(ctx context.Context, args []string) error {
 	return nil
 }
 
-func prepareConnect(ctx context.Context, args, parent []string) ([]string, []string, error) {
+func prepareConnect(ctx context.Context, args, parent []string, preflight launchPreflight) ([]string, []string, error) {
 	flags := flag.NewFlagSet("connect", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "configuration file")
@@ -56,13 +56,17 @@ func prepareConnect(ctx context.Context, args, parent []string) ([]string, []str
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := checkSettingsArguments(flags.Args()); err != nil {
+	command := flags.Args()
+	if err := checkSettingsArguments(command); err != nil {
+		return nil, nil, err
+	}
+	if err := preflight(ctx, command, config.BaseURL); err != nil {
 		return nil, nil, err
 	}
 	if err := checkCatalog(ctx, config); err != nil {
 		return nil, nil, err
 	}
-	return environment, flags.Args(), nil
+	return environment, command, nil
 }
 
 func clientEnvironment(parent []string, config *relay.ClientConfig) ([]string, error) {

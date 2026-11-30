@@ -23,7 +23,7 @@ const (
 	commandManagedBroker = "managed-broker"
 )
 
-func managedRun(ctx context.Context, args []string) error {
+func managedRun(ctx context.Context, args []string, preflight launchPreflight) error {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "configuration file")
@@ -44,6 +44,14 @@ func managedRun(ctx context.Context, args []string) error {
 	executable, err := exec.LookPath(command[0])
 	if err != nil {
 		return errors.New("client executable is unavailable")
+	}
+	// Only fixed mode knows its loopback port before startup.
+	var expectedBaseURL string
+	if config.ManagedFixedEndpoint() {
+		expectedBaseURL = "http://" + config.Listen()
+	}
+	if err := preflight(ctx, command, expectedBaseURL); err != nil {
+		return err
 	}
 	info, err := managed.Ensure(ctx, *path, config)
 	if err != nil {
