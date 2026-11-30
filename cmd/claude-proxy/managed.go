@@ -18,6 +18,7 @@ import (
 const (
 	commandStatus        = "status"
 	commandStop          = "stop"
+	commandRestart       = "restart"
 	commandManagedStart  = "managed-start"
 	commandManagedBroker = "managed-broker"
 )
@@ -85,16 +86,16 @@ func managedCommand(ctx context.Context, operation string, args []string) error 
 			return errors.New("managed generation identity is required")
 		}
 		return managed.Serve(ctx, *path, *identity)
-	case commandStatus, commandStop:
-		config, err := relay.LoadConfig(*path)
-		if err != nil {
-			return err
-		}
+	case commandStatus, commandStop, commandRestart:
 		var info managed.Info
-		if operation == commandStop {
-			info, err = managed.Stop(ctx, *path, config)
-		} else {
-			info, err = managed.Status(ctx, *path, config)
+		var err error
+		switch operation {
+		case commandStop:
+			info, err = managed.Stop(ctx, *path)
+		case commandRestart:
+			info, err = managed.Restart(ctx, *path)
+		default:
+			info, err = managed.Status(ctx, *path)
 		}
 		if err != nil {
 			return err

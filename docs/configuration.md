@@ -1,8 +1,7 @@
 # Configuration reference
 
-One process loads one configuration and its referenced secrets.
-Static keys remain in memory until the process stops. A ChatGPT route reads its separate renewable grant when needed.
-Changes require a restart.
+One process serves one profile from a validated configuration and its referenced secrets.
+Static keys remain in the serving snapshot until it is replaced. A ChatGPT route reads its separate renewable grant when needed.
 
 See [integration](integration.md) for the procedure.
 See the [examples](../examples/) for complete JSON files.
@@ -18,6 +17,7 @@ claude-proxy run --config PATH -- COMMAND [ARGS]
 claude-proxy connect --config PATH -- COMMAND [ARGS]
 claude-proxy status --config PATH
 claude-proxy stop --config PATH
+claude-proxy restart --config PATH
 ```
 
 `--version` prints the release tag, or `dev` for a source build without an injected version.
@@ -25,9 +25,11 @@ claude-proxy stop --config PATH
 Foreground operation uses a live view on a capable terminal. It shows the address, registered sessions, active requests and up to 12 recent records. After 30 seconds without active requests or new request records, it clears the recent traffic and shows `IDLE`. The original terminal screen returns on exit. `NO_COLOR` disables colors, not the live view. Redirected output and `TERM=dumb` remain append-only plain text. Detached managed brokers retain bounded JSON logs with problems and traffic summaries only. All formats omit credentials and bodies. See [Logs](#logs).
 SIGINT or SIGTERM starts bounded shutdown.
 
-`run` starts or reuses a registered server for this configuration and installed binary, including a matching manually started foreground server. It registers its PID before replacing itself with the client. The broker binds a free literal loopback port; `listen` remains the standalone-mode address. A process waiting for input or running tools still counts as a session.
+`run` starts or reuses a registered server for this configuration and installed binary, including a matching manually started foreground server. It registers its PID before replacing itself with the client. A process waiting for input or running tools still counts as a session.
 
-New configuration, selected key contents or executable bytes create a new generation. Existing clients keep their old broker. No active stream is restarted and no provider request is retried. `status` reports the current generation's actual address, mode (`manual` or `managed`), version, PID, sessions, active requests, tracking uncertainty and [traffic stats](#stats) without secrets. `stop` refuses while clients or requests remain active.
+By default, the managed broker binds a free loopback port. New configuration, selected key contents or executable bytes create a new generation on a different port. Existing clients keep their old broker. With `runtime.managed_fixed_endpoint`, a managed broker binds `listen` instead. Use `restart` to apply compatible edits at that endpoint without replacing the process.
+
+`status` reports the serving fixed endpoint, if registered for this path, or the current default generation. It reports the actual address, mode (`manual` or `managed`), version, PID, sessions, active requests, tracking uncertainty and [traffic stats](#stats) without secrets. `fixed_endpoint: true` identifies a path-keyed registration. `stop` still refuses while clients or forwarded requests remain active.
 
 macOS tracks process exits with kqueue. Linux records the process birth identity and checks exit/zombie state. Unknown liveness prevents idle shutdown. Detached descendants must register through their own launcher; scanning unrelated processes is not supported.
 
@@ -45,16 +47,16 @@ The parser rejects invalid UTF-8, duplicate keys and unknown fields.
 Field names are case-sensitive.
 The parser rejects null values, extra JSON values and unsupported versions.
 
-| Field               | Required | Meaning                                                         |
-| ------------------- | -------- | --------------------------------------------------------------- |
-| `version`           | Yes      | Integer `1`                                                     |
-| `profile`           | Yes      | `personal` or `work`                                            |
-| `listen`            | Yes      | Literal `127.0.0.1` and an explicit port from 1 to 65535        |
-| `access_token_file` | Yes      | File that contains this profile's local access token            |
-| `router_provider`   | No       | Router profile name the child selects; `model-proxy` by default |
-| `upstreams`         | Yes      | Nonempty object of named upstreams                              |
-| `models`            | Yes      | Nonempty object of exact native model IDs                       |
-| `runtime`           | No       | Idle timeout, forwarding concurrency, header wait and log level |
+| Field               | Required | Meaning                                                                  |
+| ------------------- | -------- | ------------------------------------------------------------------------ |
+| `version`           | Yes      | Integer `1`                                                              |
+| `profile`           | Yes      | `personal` or `work`                                                     |
+| `listen`            | Yes      | Literal `127.0.0.1` and an explicit port from 1 to 65535                 |
+| `access_token_file` | Yes      | File that contains this profile's local access token                     |
+| `router_provider`   | No       | Router profile name the child selects; `model-proxy` by default          |
+| `upstreams`         | Yes      | Nonempty object of named upstreams                                       |
+| `models`            | Yes      | Nonempty object of exact native model IDs                                |
+| `runtime`           | No       | Idle timeout, concurrency, header wait, log level and fixed managed mode |
 
 ### Router profile selection
 
@@ -76,9 +78,20 @@ Different proxy configurations can select different router profiles in one Claud
 
 Both foreground and managed servers register in the same private control registry. Matching means the canonical configuration path, immutable configuration/credential snapshot and installed executable match; the catalog alone is not proof of identity. Servers from older versions without foreground registration need one restart after upgrading. A missing current-generation registration does not prove an older proxy is stopped. In that case `status` makes a bounded TCP-only observation of the configured listener, sends no credentials or HTTP request, and clearly labels an occupied port as unverified. Older managed generations may use other ports. Unknown processes listening on a port are never adopted or killed.
 
-Managed servers bind a free loopback port. Foreground servers bind `listen`. The launcher asks the registry for the actual address and passes it only to its child; no port edits or guessing are needed. Different configurations have separate identities and local tokens. For multiple foreground configurations, select distinct `listen` ports; a collision fails clearly rather than attaching to another config.
+Foreground servers and fixed managed brokers bind `listen`. The launcher asks the registry for the actual address and passes it only to its child. Give different configurations separate local tokens and distinct fixed `listen` ports. A collision fails rather than attaching to another configuration.
 
 A repeated foreground start reports an existing matching server and exits without creating a duplicate or changing its ownership mode. A managed server remains managed; a manual server remains manual. Manually started servers never auto-close, even when the config includes a managed idle timeout. Use Ctrl-C/SIGTERM or an explicit idle-only `stop` command to stop them. Stopping a manual server can affect clients attached to it.
+
+### Fixed managed endpoint and planned restart
+
+Set `runtime.managed_fixed_endpoint` to `true` to opt in. It is a boolean that defaults to `false`.
+The private registry identifies the serving fixed endpoint by canonical configuration path, even if the file is edited or temporarily invalid. A new `run` requires a matching serving snapshot and executable. It does not apply edits or replace a serving broker.
+
+`restart --config PATH` validates the candidate locally and installs it in the running managed process. It requires the same executable, fixed mode, profile, `listen`, local token contents and `router_provider`. Keep every existing model ID and token-count route. Do not add a client OAuth requirement to an existing model. You can change compatible upstream routes, static provider keys and other runtime settings. Manual servers do not support this command.
+
+Restart refuses if an HTTP request is active, including a live stream. It does not interrupt, queue or replay a request. After a successful reply, the same client can send its next request with its original URL and token. The listener, HTTP connections and process registrations stay in place. The idle window restarts and traffic counters start at the new snapshot. Failed preflight leaves the serving snapshot unchanged.
+
+This is a configuration reload, not a binary upgrade, forced reset or crash recovery. See the [operator procedure](integration.md#opt-in-fixed-managed-endpoint).
 
 ### Runtime settings
 
@@ -103,7 +116,7 @@ A repeated foreground start reports an existing matching server and exits withou
 
 Managed runtime files live in an owner-only `claude-proxy` directory below the OS user cache directory, or `XDG_RUNTIME_DIR` when set. Locks, control sockets and bounded private logs are machine state, not configuration. The selected runtime parent must be absolute and the control socket path must fit within 100 bytes. Set a shorter private `XDG_RUNTIME_DIR` if needed.
 
-Control messages contain process and generation metadata and traffic counts, never API keys or OAuth. Each generation keeps its current log and one previous `.log.1` file, each at most 1 MiB. Stopped brokers may leave stale sockets/locks/logs; the startup-lock owner safely replaces a stale socket. Do not delete runtime files while brokers are running.
+Control messages contain process and generation metadata and traffic counts, never API keys or OAuth. Each default generation or fixed registration keeps its current log and one previous `.log.1` file, each at most 1 MiB. Stopped brokers may leave stale sockets/locks/logs; the startup-lock owner safely replaces a stale socket. Do not delete runtime files while brokers are running.
 
 Listener hostnames, wildcard addresses and leading-zero ports are invalid.
 Each profile needs its own listener, token and provider keys.
@@ -327,7 +340,7 @@ Successful generation records are short at `info` and detailed at `debug` or `tr
 
 Each server counts requests per path, model and upstream from its start: outcomes, retries, tokens, and the 50th and 95th percentiles of time to first byte and of forwarded-request duration. Percentiles are upper bounds of fixed buckets from 100 ms to 5 minutes. Stats retain configured route labels only. Provider-reported model identities appear in request records, not aggregate keys or token totals.
 
-- `status` returns the counts since start in its `stats` field. It also returns current `registered_clients`, `active_requests` and `tracking_uncertain` values. Traffic summaries include these current values too.
+- `status` returns the counts since start or the last successful fixed-endpoint restart in its `stats` field. It also returns current `registered_clients`, `active_requests` and `tracking_uncertain` values. Traffic summaries include these current values too.
 - Registered clients are processes launched through `claude-proxy run`, including clients of a foreground server. They may be waiting for input or tools. Direct, manually configured clients are not registered; the display marks that limit. Active requests include direct clients and live streams, not idle HTTP connections. A `tracking_uncertain` value of `true` means at least one registered process could not be verified.
 - Every 5 minutes, and once at shutdown, the log gets one `info` summary per route that had traffic in that period. Intervals without new traffic emit no summary. Catalog reads are left out. An idle live view does not redisplay these historical summaries; its current counts remain visible.
 

@@ -28,13 +28,18 @@ type lease struct {
 }
 
 type broker struct {
-	mu        sync.Mutex
-	leases    map[int]lease
-	server    *relay.Server
-	info      Info
-	closing   bool
-	cancel    context.CancelFunc
-	idleSince time.Time
+	mu         sync.Mutex
+	leases     map[int]lease
+	server     *relay.Server
+	info       Info
+	closing    bool
+	cancel     context.CancelFunc
+	idleSince  time.Time
+	ctx        context.Context
+	config     *relay.Config
+	location   location
+	reloadable *relay.ReloadableServer
+	log        io.Writer
 }
 
 // StartDetached uses a short-lived starter so brokers are reaped by the OS,
@@ -87,34 +92,53 @@ func Serve(ctx context.Context, path, identity string) error {
 	}
 	sink := &boundedLog{path: loc.log, file: logFile}
 	defer func() { _ = sink.Close() }()
-	// The detached log is read after the fact, so routine success stays out
-	// of it (INFO) unless the configuration asks for more.
-	logger := slog.New(slog.NewJSONHandler(sink, &slog.HandlerOptions{
-		Level: config.LogLevel(slog.LevelInfo), ReplaceAttr: relay.NameLevel,
-	}))
+	listener, err := listenManaged(ctx, config, (&net.ListenConfig{}).Listen)
+	if err != nil {
+		return errors.New("cannot bind managed loopback listener")
+	}
+	defer func() { _ = listener.Close() }()
 	control, err := listenControl(ctx, loc)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = control.Close() }()
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
-	if err != nil {
-		return errors.New("cannot bind managed loopback listener")
-	}
-	defer func() { _ = listener.Close() }()
-	return serveBroker(ctx, config, relay.NewServer(config, logger), control, listener, identity, ModeManaged, nil, nil)
+	return serveBroker(ctx, config, relay.NewServer(config, managedLogger(config, sink)), control, listener, loc, ModeManaged, nil, nil, sink)
 }
 
-func serveBroker(ctx context.Context, config *relay.Config, server *relay.Server, control, listener net.Listener, identity, mode string, ready func(), activity func(int, bool, int)) error {
+func listenManaged(ctx context.Context, config *relay.Config, bind func(context.Context, string, string) (net.Listener, error)) (net.Listener, error) {
+	if config.ManagedFixedEndpoint() {
+		return listenFixed(ctx, config.Listen(), bind)
+	}
+	return bind(ctx, "tcp4", "127.0.0.1:0")
+}
+
+func managedLogger(config *relay.Config, sink io.Writer) *slog.Logger {
+	// The detached log is read after the fact, so routine success stays out
+	// of it (INFO) unless the configuration asks for more.
+	return slog.New(slog.NewJSONHandler(sink, &slog.HandlerOptions{
+		Level: config.LogLevel(slog.LevelInfo), ReplaceAttr: relay.NameLevel,
+	}))
+}
+
+func serveBroker(ctx context.Context, config *relay.Config, server *relay.Server, control, listener net.Listener, loc location, mode string, ready func(), activity func(int, bool, int), sink io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	state := &broker{cancel: cancel, leases: make(map[int]lease), server: server, info: Info{Address: listener.Addr().String(), Identity: identity, Version: buildVersion(), PID: os.Getpid(), Mode: mode}}
+	state := &broker{
+		ctx: ctx, cancel: cancel, leases: make(map[int]lease), server: server, location: loc, config: config, log: sink,
+		info: Info{Address: listener.Addr().String(), Identity: loc.identity, Version: buildVersion(), PID: os.Getpid(), Mode: mode, FixedEndpoint: config.ManagedFixedEndpoint()},
+	}
+	serve := server.Serve
+	if state.info.FixedEndpoint && mode == ModeManaged {
+		state.reloadable = relay.NewReloadableServer(ctx, server)
+		defer state.reloadable.Close()
+		serve = state.reloadable.Serve
+	}
 	controlsDone := make(chan error, 1)
 	go func() {
-		controlsDone <- serveControl(ctx, control, func(connection net.Conn) { state.handle(connection, identity) })
+		controlsDone <- serveControl(ctx, control, func(connection net.Conn) { state.handle(connection, loc.controlID) })
 	}()
 	served := make(chan error, 1)
-	go func() { served <- server.Serve(ctx, listener) }()
+	go func() { served <- serve(ctx, listener) }()
 	if ready != nil {
 		ready()
 	}
@@ -156,7 +180,8 @@ func serveBroker(ctx context.Context, config *relay.Config, server *relay.Server
 
 func (b *broker) handle(connection net.Conn, identity string) {
 	defer func() { _ = connection.Close() }()
-	_ = connection.SetDeadline(time.Now().Add(2 * time.Second))
+	deadline := time.Now().Add(controlTimeout)
+	_ = connection.SetDeadline(deadline)
 	var message request
 	if err := json.NewDecoder(io.LimitReader(connection, 8192)).Decode(&message); err != nil {
 		return
@@ -164,28 +189,23 @@ func (b *broker) handle(connection net.Conn, identity string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	reply := response{}
+	if b.info.FixedEndpoint {
+		reply.ControlID = identity
+	}
 	if message.Identity != identity || b.closing {
 		reply.Error = "broker_not_available"
 	} else {
 		switch message.Operation {
 		case operationStatus:
+			if b.info.FixedEndpoint && message.Generation != "" && message.Generation != b.info.Identity {
+				reply.Error = controlSnapshotMismatch
+			}
 		case operationRegister:
-			if message.PID < 1 {
-				reply.Error = "invalid_client"
+			if b.info.FixedEndpoint && message.Generation != b.info.Identity {
+				reply.Error = controlSnapshotMismatch
 				break
 			}
-			watch, err := watchProcess(message.PID)
-			if errors.Is(err, os.ErrProcessDone) {
-				reply.Error = "client_exited"
-				break
-			}
-			if old, exists := b.leases[message.PID]; exists && old.watch != nil {
-				old.watch.close()
-			}
-			// Registration binds a fresh process identity, even if a numeric PID was reused.
-			b.leases[message.PID] = lease{watch: watch}
-
-			b.idleSince = time.Time{}
+			reply.Error = b.register(message.PID, watchProcess)
 		case operationStop:
 			if len(b.leases) > 0 || !b.server.BeginDrainIfIdle() {
 				reply.Error = "broker_busy"
@@ -193,6 +213,8 @@ func (b *broker) handle(connection net.Conn, identity string) {
 			}
 			b.closing = true
 			defer b.cancel()
+		case operationRestart:
+			reply.Error = b.restart(message.Generation, deadline)
 		default:
 			reply.Error = "unknown_control_operation"
 		}
@@ -204,6 +226,26 @@ func (b *broker) handle(connection net.Conn, identity string) {
 		reply.Stats = &stats
 	}
 	_ = json.NewEncoder(connection).Encode(reply)
+}
+
+func (b *broker) register(pid int, watchClient func(int) (*processWatch, error)) string {
+	if pid < 1 {
+		return "invalid_client"
+	}
+	watch, err := watchClient(pid)
+	if errors.Is(err, os.ErrProcessDone) {
+		return "client_exited"
+	}
+	if err != nil {
+		return controlClientWatchFailed
+	}
+	if old, exists := b.leases[pid]; exists && old.watch != nil {
+		old.watch.close()
+	}
+	// Registration binds a fresh process identity, even if a numeric PID was reused.
+	b.leases[pid] = lease{watch: watch}
+	b.idleSince = time.Time{}
+	return ""
 }
 
 func (b *broker) snapshot() Info {
@@ -240,6 +282,9 @@ func (b *broker) tick(now time.Time, idle time.Duration) bool {
 	}
 	info := b.snapshot()
 	b.server.SetClients(info.Sessions, info.Uncertain)
+	if b.reloadable != nil {
+		idle = b.config.IdleTimeout()
+	}
 	if b.info.Mode == ModeManual || idle == 0 || len(b.leases) > 0 || b.server.ActiveRequests() > 0 {
 		b.idleSince = time.Time{}
 		return false
@@ -251,7 +296,11 @@ func (b *broker) tick(now time.Time, idle time.Duration) bool {
 	if now.Sub(b.idleSince) < idle {
 		return false
 	}
-	if !b.server.BeginDrainIfIdle() {
+	beginDrain := b.server.BeginDrainIfIdle
+	if b.reloadable != nil {
+		beginDrain = func() bool { return b.server.BeginDrainAfterIdle(now, b.idleSince, idle) }
+	}
+	if !beginDrain() {
 		b.idleSince = time.Time{}
 		return false
 	}

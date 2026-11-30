@@ -44,6 +44,9 @@ func main() {
 		if len(os.Args) > 1 && os.Args[1] == commandStop {
 			message = "stop failed"
 		}
+		if len(os.Args) > 1 && os.Args[1] == commandRestart {
+			message = "restart failed"
+		}
 		logger.Error(message, "category", err.Error())
 		os.Exit(1)
 	}
@@ -63,7 +66,7 @@ func run(ctx context.Context, args []string, logger *slog.Logger, level *slog.Le
 			return connect(ctx, args[1:])
 		case "run":
 			return managedRun(ctx, args[1:])
-		case commandManagedStart, commandManagedBroker, commandStatus, commandStop:
+		case commandManagedStart, commandManagedBroker, commandStatus, commandStop, commandRestart:
 			return managedCommand(ctx, args[0], args[1:])
 		}
 	}

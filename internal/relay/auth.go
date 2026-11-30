@@ -11,11 +11,12 @@ const localKeyHeader = "X-Claude-Proxy-Key"
 
 func localAccess(header http.Header, token string) bool {
 	values := header.Values(localKeyHeader)
-	if len(values) != 1 {
-		return false
-	}
-	supplied := sha256.Sum256([]byte(values[0]))
-	expected := sha256.Sum256([]byte(token))
+	return len(values) == 1 && sameSecret(values[0], token)
+}
+
+func sameSecret(a, b string) bool {
+	supplied := sha256.Sum256([]byte(a))
+	expected := sha256.Sum256([]byte(b))
 	return subtle.ConstantTimeCompare(supplied[:], expected[:]) == 1
 }
 

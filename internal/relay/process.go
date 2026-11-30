@@ -24,24 +24,32 @@ func Serve(ctx context.Context, config *Config, logger *slog.Logger) error {
 }
 
 func (s *Server) serveListener(ctx context.Context, listener net.Listener, grace time.Duration) error {
+	defer s.transport.CloseIdleConnections()
+	// Runs after shutdown has drained requests, so the final summary is complete.
+	defer s.startStats(ctx)()
+	return serveHTTP(ctx, listener, grace, s, s.config, s.logger)
+}
+
+func (s *Server) startStats(ctx context.Context) func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); s.reportStats(context.WithoutCancel(ctx), stop) }()
+	return func() { close(stop); <-done }
+}
+
+func serveHTTP(ctx context.Context, listener net.Listener, grace time.Duration, handler http.Handler, config *Config, logger *slog.Logger) error {
 	active, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
-	defer s.transport.CloseIdleConnections()
-	stopStats, statsDone := make(chan struct{}), make(chan struct{})
-	go func() { defer close(statsDone); s.reportStats(active, stopStats) }()
-	// Runs after shutdown has drained requests, so the final summary is complete.
-	defer func() { close(stopStats); <-statsDone }()
 	server := &http.Server{
-		Handler: s, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readBodyTimeout,
+		Handler: handler, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readBodyTimeout,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: maxHeaderBytes,
 		BaseContext: func(net.Listener) context.Context { return active },
 	}
 	// The stdlib server can log raw connection/parser errors; use the same fixed
 	// category sink as the proxy, never the default logger.
-	server.ErrorLog = log.New(&serverLog{logger: s.logger}, "", 0)
+	server.ErrorLog = log.New(&serverLog{logger: logger}, "", 0)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	s.logger.Info("ready", "profile", s.config.profile, "listen", s.config.listen)
+	logger.Info("ready", "profile", config.profile, "listen", config.listen)
 	select {
 	case err := <-done:
 		if errors.Is(err, http.ErrServerClosed) {

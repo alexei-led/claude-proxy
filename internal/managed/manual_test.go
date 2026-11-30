@@ -151,7 +151,7 @@ func TestForegroundBindWaitsForRetiringListener(t *testing.T) {
 		}
 		return (&net.ListenConfig{}).Listen(ctx, network, address)
 	}
-	listener, err := listenForeground(t.Context(), "127.0.0.1:0", bind)
+	listener, err := listenFixed(t.Context(), "127.0.0.1:0", bind)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestForegroundBindWaitsForRetiringListener(t *testing.T) {
 func TestForegroundBindRefusesOtherErrorsAndHonorsCancellation(t *testing.T) {
 	calls := 0
 	denied := func(context.Context, string, string) (net.Listener, error) { calls++; return nil, syscall.EACCES }
-	if listener, err := listenForeground(t.Context(), "127.0.0.1:1", denied); err == nil {
+	if listener, err := listenFixed(t.Context(), "127.0.0.1:1", denied); err == nil {
 		_ = listener.Close()
 		t.Fatal("bind permission failure accepted")
 	}
@@ -174,7 +174,7 @@ func TestForegroundBindRefusesOtherErrorsAndHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	busy := func(context.Context, string, string) (net.Listener, error) { return nil, syscall.EADDRINUSE }
-	if listener, err := listenForeground(ctx, "127.0.0.1:1", busy); err == nil {
+	if listener, err := listenFixed(ctx, "127.0.0.1:1", busy); err == nil {
 		_ = listener.Close()
 		t.Fatal("canceled bind accepted")
 	}

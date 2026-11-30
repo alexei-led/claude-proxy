@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,23 +22,20 @@ func ServeForeground(ctx context.Context, path string, config *relay.Config, log
 	}
 	startup, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	lock, err := acquire(startup, loc.lock)
+	release, err := lockStartup(startup, loc)
 	if err != nil {
 		return err
 	}
-	locked := true
-	unlock := func() {
-		if locked {
-			_ = lock.Close()
-			locked = false
-		}
-	}
+	unlock := sync.OnceFunc(release)
 	defer unlock()
 	for {
-		info, err := exchange(startup, loc, request{Operation: operationStatus})
+		info, err := exchangeForLaunch(startup, loc, operationStatus)
 		if err == nil {
 			logger.Info("already running", "profile", config.Profile(), "listen", info.Address, "pid", info.PID, "mode", info.Mode, "version", info.Version)
 			return nil
+		}
+		if errors.Is(err, errSnapshotMismatch) {
+			return err
 		}
 		// Only a refused or missing socket is stale; see Ensure.
 		if errors.Is(err, errNoRegistration) {
@@ -50,7 +48,7 @@ func ServeForeground(ctx context.Context, path string, config *relay.Config, log
 	if err := removeStaleSocket(loc.socket); err != nil {
 		return err
 	}
-	listener, err := listenForeground(startup, config.Listen(), (&net.ListenConfig{}).Listen)
+	listener, err := listenFixed(startup, config.Listen(), (&net.ListenConfig{}).Listen)
 	if err != nil {
 		return errors.New("cannot bind configured loopback listener; inspect the port or restart an older unregistered proxy")
 	}
@@ -62,12 +60,12 @@ func ServeForeground(ctx context.Context, path string, config *relay.Config, log
 	defer func() { _ = control.Close() }()
 	logger.Info("starting", "profile", config.Profile(), "listen", listener.Addr().String(), "pid", os.Getpid(), "mode", ModeManual, "version", buildVersion())
 	defer logger.Info("stopped", "profile", config.Profile(), "mode", ModeManual)
-	return serveBroker(ctx, config, relay.NewServer(config, logger), control, listener, loc.identity, ModeManual, unlock, activity)
+	return serveBroker(ctx, config, relay.NewServer(config, logger), control, listener, loc, ModeManual, unlock, activity, nil)
 }
 
 // A retiring registered server can close control just before releasing TCP.
 // These are bounded local startup retries, never provider request retries.
-func listenForeground(ctx context.Context, address string, bind func(context.Context, string, string) (net.Listener, error)) (net.Listener, error) {
+func listenFixed(ctx context.Context, address string, bind func(context.Context, string, string) (net.Listener, error)) (net.Listener, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	for {
