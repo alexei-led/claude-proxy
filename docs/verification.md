@@ -14,12 +14,12 @@ A passing fake-provider test does not prove a real provider or client combinatio
 | `v0.1.4` | [Release notes](releases/v0.1.4.md) | Tool-schema `pattern` removal on server-key routes                                   |
 | `v0.3.0` | [Release notes](releases/v0.3.0.md) | Prepared: source-labeled model attribution in request diagnostics                    |
 | `v0.6.0` | [Release notes](releases/v0.6.0.md) | Reuse Codex CLI and Pi credentials for ChatGPT plan routes                           |
+| `v0.6.1` | [Release notes](releases/v0.6.1.md) | Valar CLI SSO through an explicitly trusted gateway                                  |
 
 [GitHub Releases](https://github.com/alexei-led/claude-proxy/releases) is the source of publication status.
 Committed notes alone do not prove that a release exists.
 
-The proxy runtime is unchanged between these versions.
-The corrected router examples can be used with the v0.1.0 binary.
+The corrected router examples can be used with the v0.1.0 binary. The gateway SSO option requires v0.6.1 or later.
 Release preparation does not authorize a tag or external publication.
 
 **Controlled experiments:** supported by the exact local and live cases recorded here.

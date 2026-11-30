@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -26,8 +27,16 @@ type valarSession struct {
 // credentials out of the immutable configuration and read the private file
 // once per logical request so concurrent agents can pick up a new login.
 func valarConfigPath(config string, entry upstreamConfig) (string, error) {
-	if entry.MessagesURL != valarOrigin+messagesPath || (entry.CountTokensURL != "" && entry.CountTokensURL != valarOrigin+countTokensPath) {
-		return "", errors.New("valar_sso requires the public Valar Messages endpoint")
+	base := entry.Auth.GatewayBaseURL
+	if base == "" {
+		if entry.MessagesURL != valarOrigin+messagesPath || (entry.CountTokensURL != "" && entry.CountTokensURL != valarOrigin+countTokensPath) {
+			return "", errors.New("valar_sso requires the public Valar Messages endpoint")
+		}
+	} else {
+		parsed, err := endpoint(base + messagesPath)
+		if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || strings.HasSuffix(base, "/") || parsed.EscapedPath() != parsed.Path || path.Clean(parsed.Path) != parsed.Path || entry.MessagesURL != base+messagesPath || entry.CountTokensURL != "" {
+			return "", errors.New("invalid trusted Valar gateway configuration")
+		}
 	}
 	path := entry.Auth.KeyFile
 	if path == "" {
@@ -64,12 +73,12 @@ func readValarSession(path string) (valarSession, error) {
 	return session, nil
 }
 
-func (v valarSession) authorize(h http.Header) {
+func (v valarSession) authorize(h http.Header, direct bool) {
 	h.Set("Authorization", "Bearer "+v.Token)
 	h.Set("X-Valar-Harness", "claude")
-	// The token identifies the engineer. Forward an optional CLI attribution
-	// label only when it matches Valar's normalized client-id format.
-	if v.UserID != "" && len(v.UserID) <= 64 && strings.Trim(v.UserID, "abcdefghijklmnopqrstuvwxyz0123456789._-@+") == "" {
+	// The gateway can attribute the request by token. Send the optional CLI
+	// label only to Valar itself and only in its normalized client-id format.
+	if direct && v.UserID != "" && len(v.UserID) <= 64 && strings.Trim(v.UserID, "abcdefghijklmnopqrstuvwxyz0123456789._-@+") == "" {
 		h.Set("X-Valar-Client-Id", v.UserID)
 	}
 }

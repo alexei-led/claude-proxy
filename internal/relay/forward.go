@@ -45,8 +45,10 @@ func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy 
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Do not SetURL: its path joining and query cleanup change this contract.
 			destination := *target
-			destination.RawQuery = pr.In.URL.RawQuery
-			destination.ForceQuery = pr.In.URL.ForceQuery
+			if !route.valarGateway {
+				destination.RawQuery = pr.In.URL.RawQuery
+				destination.ForceQuery = pr.In.URL.ForceQuery
+			}
 			pr.Out.URL = &destination
 			pr.Out.Host = target.Host
 			oauth, _ := oauthAuthorization(pr.In.Header)
@@ -56,12 +58,20 @@ func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy 
 			if route.mode == authValarSSO {
 				// Only the validated, request-local Valar session supplies these headers.
 				session := pr.In.Context().Value(valarSessionKey{}).(valarSession)
-				session.authorize(pr.Out.Header)
+				session.authorize(pr.Out.Header, !route.valarGateway)
+				if route.valarGateway {
+					pr.Out.Header.Set("X-Dci-Gw-Upstream", "valar")
+					pr.Out.Header.Set("X-Valar-Completion-Window", "asap")
+					pr.Out.Header.Set("X-Dci-Gw-Version", "v2")
+				}
 			}
 			pr.Out.GetBody = nil
 			pr.Out.Trailer = nil
 		},
 		ModifyResponse: func(response *http.Response) error {
+			if route.valarGateway && response.StatusCode >= 300 && response.StatusCode < 400 {
+				return errors.New("upstream redirect rejected")
+			}
 			if response.StatusCode == http.StatusSwitchingProtocols {
 				return errors.New("upstream protocol upgrade rejected")
 			}
