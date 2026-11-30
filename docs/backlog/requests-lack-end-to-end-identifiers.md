@@ -1,10 +1,12 @@
 ---
-worth: yes
+worth: done
 where: internal/relay/log.go:64
 added: 2026-11-30
 ---
 
 # Requests have no end-to-end identifier and successes leave no default record
+
+Status: done. The relay now returns a local request ID and records it in the completion log. Successful Messages requests have a short `info` record.
 
 Priority: high.
 

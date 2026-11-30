@@ -1,7 +1,9 @@
 package relay
 
 import (
+	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log"
@@ -11,6 +13,36 @@ import (
 	"net/url"
 	"time"
 )
+
+var errRedirectRejected = errors.New("upstream redirect rejected")
+var errUpgradeRejected = errors.New("upstream protocol upgrade rejected")
+
+func transportCause(err error) string {
+	var dns *net.DNSError
+	var op *net.OpError
+	var netErr net.Error
+	var cert *tls.CertificateVerificationError
+	var record tls.RecordHeaderError
+	var unknown x509.UnknownAuthorityError
+	switch {
+	case errors.Is(err, errRedirectRejected):
+		return "redirect_rejected"
+	case errors.Is(err, errUpgradeRejected):
+		return "upgrade_rejected"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.As(err, &cert), errors.As(err, &unknown), errors.As(err, &record):
+		return "tls"
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.As(err, &op) && op.Op == reasonDial:
+		return reasonDial
+	default:
+		return failureTransport
+	}
+}
 
 func newTransport(limit int, headerWait time.Duration) *http.Transport {
 	return &http.Transport{
@@ -70,17 +102,22 @@ func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy 
 		},
 		ModifyResponse: func(response *http.Response) error {
 			if route.valarGateway && response.StatusCode >= 300 && response.StatusCode < 400 {
-				return errors.New("upstream redirect rejected")
+				return errRedirectRejected
 			}
 			if response.StatusCode == http.StatusSwitchingProtocols {
-				return errors.New("upstream protocol upgrade rejected")
+				return errUpgradeRejected
 			}
 			stripCredentials(response.Header)
+			response.Header.Del("X-Relay-Request-Id")
+			response.Trailer.Del("X-Relay-Request-Id")
 			stripCredentials(response.Trailer)
 			response.Body = &cleanTrailers{ReadCloser: response.Body, response: response}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if summary, ok := w.(*responseSummary); ok && r.Context().Err() == nil {
+				summary.failureOrigin, summary.failureCause = failureTransport, transportCause(err)
+			}
 			status := http.StatusBadGateway
 			var networkError net.Error
 			switch {
@@ -105,6 +142,7 @@ func (body *cleanTrailers) Read(buffer []byte) (int, error) {
 	n, err := body.ReadCloser.Read(buffer)
 	if err != nil {
 		stripCredentials(body.response.Trailer)
+		body.response.Trailer.Del("X-Relay-Request-Id")
 	}
 	return n, err
 }

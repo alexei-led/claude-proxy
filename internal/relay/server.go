@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -69,7 +70,7 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	summary := &responseSummary{ResponseWriter: w, start: time.Now()}
+	summary := &responseSummary{ResponseWriter: w, start: time.Now(), relayID: rand.Text()}
 	kind := pathKind(r)
 	defer s.finishRequest(r.Context(), summary, r.Method, kind)
 	if !localAccess(r.Header, s.config.token) {
@@ -130,8 +131,17 @@ func (s *Server) finishRequest(ctx context.Context, summary *responseSummary, me
 	err, _ := recovered.(error)
 	if summary.usage != nil {
 		summary.usage.finish()
+		if summary.usage.errorType != "" && summary.failureOrigin == "" {
+			summary.failureOrigin, summary.failureCause = failureProvider, "error_body"
+			if summary.usage.mode == tapSSE {
+				summary.failureCause = "error_event"
+			}
+		}
 	}
 	result := requestOutcome(summary, errors.Is(err, http.ErrAbortHandler), ctx.Err() != nil)
+	if recovered != nil && !errors.Is(err, http.ErrAbortHandler) {
+		result = outcomeInternalError
+	}
 	elapsed := time.Since(summary.start)
 	s.stats.record(kind, summary, result, elapsed)
 	s.logRequest(ctx, summary, method, kind, result, elapsed)

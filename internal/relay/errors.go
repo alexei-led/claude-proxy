@@ -7,10 +7,13 @@ import (
 )
 
 // responseSummary records what the access log and stats need about one
-// request while passing the response through unchanged.
+// request, filters credential headers, and stamps the relay ID. The body is forwarded.
 type responseSummary struct {
 	http.ResponseWriter
 	start             time.Time
+	relayID           string
+	failureOrigin     string
+	failureCause      string
 	status            int
 	bytes             int
 	requestBytes      int
@@ -35,8 +38,14 @@ func (w *responseSummary) Unwrap() http.ResponseWriter { return w.ResponseWriter
 func (w *responseSummary) WriteHeader(status int) {
 	// ReverseProxy forwards 1xx headers before ModifyResponse is called.
 	stripCredentials(w.Header())
+	if w.relayID != "" {
+		w.Header().Set("X-Relay-Request-Id", w.relayID)
+	}
 	if status >= 200 && w.status == 0 {
 		w.status = status
+		if w.forwarded && w.category == "" && status >= 400 && w.failureOrigin == "" {
+			w.failureOrigin, w.failureCause = failureProvider, "http_status"
+		}
 		if w.forwarded && w.category == "" {
 			w.ttfb = time.Since(w.start)
 			w.requestID = upstreamRequestID(w.Header())

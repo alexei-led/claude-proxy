@@ -1,10 +1,12 @@
 ---
-worth: yes
+worth: done
 where: internal/relay/server.go:134
 added: 2026-11-30
 ---
 
 # A recovered panic can be logged and counted as success
+
+Status: done. The relay now records unexpected panics as `internal_error` and re-panics with the original value.
 
 Priority: medium.
 

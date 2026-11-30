@@ -36,6 +36,7 @@ func outboundHeaders(in http.Header, route *upstream, oauth string) http.Header 
 	if route.mode == authOAuth {
 		out = in.Clone()
 		stripCredentials(out)
+		out.Del("X-Relay-Request-Id")
 		out.Set("Authorization", oauth)
 	} else {
 		out = make(http.Header)

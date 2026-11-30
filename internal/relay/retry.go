@@ -34,7 +34,7 @@ type replayKey struct{}
 type replay struct {
 	body    []byte
 	retries int
-	reasons []string // per retry: the upstream status, or "dial"
+	reasons []string // per retry: the upstream status, or reasonDial
 }
 
 // retrier re-sends a request the upstream provably did not start generating:
@@ -63,7 +63,7 @@ func (r *retrier) RoundTrip(req *http.Request) (*http.Response, error) {
 		if !again {
 			return resp, err
 		}
-		reason := "dial"
+		reason := reasonDial
 		if resp != nil {
 			reason = strconv.Itoa(resp.StatusCode)
 			// Close without reading: an upstream that sends 503 headers and then stalls
@@ -100,7 +100,7 @@ func (r *retrier) next(ctx context.Context, attempt int, resp *http.Response, er
 		return wait, true
 	}
 	var op *net.OpError
-	return wait, errors.As(err, &op) && op.Op == "dial"
+	return wait, errors.As(err, &op) && op.Op == reasonDial
 }
 
 // backoff doubles per attempt up to retryMaxDelay, with jitter in [d/2, d] so

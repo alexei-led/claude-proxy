@@ -178,6 +178,14 @@ func requestDetails(values map[string]slog.Value) string {
 			parts = append(parts, field.label+" "+model)
 		}
 	}
+	if id := text(values, "relay_request_id"); id != "" {
+		parts = append(parts, "relay id "+id)
+	}
+	for _, key := range []string{"failure_origin", "failure_cause"} {
+		if v := text(values, key); v != "" {
+			parts = append(parts, v)
+		}
+	}
 	result := text(values, "outcome")
 	for _, key := range []string{"outcome", "category", "error_type"} {
 		if value := text(values, key); value != "" && value != "ok" {
