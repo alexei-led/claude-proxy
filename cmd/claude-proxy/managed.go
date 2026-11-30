@@ -45,8 +45,12 @@ func managedRun(ctx context.Context, args []string, preflight launchPreflight) e
 	if err != nil {
 		return errors.New("client executable is unavailable")
 	}
-	// A new managed broker chooses its loopback port during startup.
-	if err := preflight(ctx, command, ""); err != nil {
+	// Only fixed mode knows its loopback port before startup.
+	var expectedBaseURL string
+	if config.ManagedFixedEndpoint() {
+		expectedBaseURL = "http://" + config.Listen()
+	}
+	if err := preflight(ctx, command, expectedBaseURL); err != nil {
 		return err
 	}
 	info, err := managed.Ensure(ctx, *path, config)

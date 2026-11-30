@@ -301,8 +301,8 @@ File checks are a startup diagnostic, not a sandbox against another same-user wr
 On macOS, `run` and `connect` check Claude Code managed preferences before starting a broker or sending the catalog request.
 The per-user `com.anthropic.claudecode.plist` in `/Library/Managed Preferences/<user>/` takes precedence over the device copy in `/Library/Managed Preferences/`.
 Only a missing per-user file permits the device fallback. An unreadable or invalid authoritative file stops the launch.
-The check looks only at `env.ANTHROPIC_BASE_URL`. A set value stops `run` because a managed broker can choose its port at startup.
-For `connect`, a set value must match the configured proxy URL exactly. An empty value is not a match.
+The check looks only at `env.ANTHROPIC_BASE_URL`. A set value stops an ephemeral `run` because the broker chooses its port at startup.
+For a fixed-endpoint `run` or for `connect`, a set value must match the configured proxy URL exactly. An empty value is not a match.
 If the check stops launch, ask your macOS administrator to review the managed preferences and approve the proxy route.
 The helper does not change managed preferences or show their values.
 
@@ -402,7 +402,7 @@ For an already running session, run `status` before and after an approved test t
 claude-proxy status --config "$proxy_config"
 ```
 
-Compare `stats.since` to make sure that both snapshots show the same server start.
+Compare `stats.since` to make sure both snapshots cover the same server start or fixed-endpoint restart.
 Use `stats.active_requests` to check for requests still in progress. `stats.routes[].requests` counts completed requests for that route.
 
 - No increase for `stats.routes[]` entries with `path: "messages"`, after requests finish, means no Messages request completed on this proxy in that interval.
