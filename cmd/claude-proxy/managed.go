@@ -22,7 +22,7 @@ const (
 	commandManagedBroker = "managed-broker"
 )
 
-func managedRun(ctx context.Context, args []string) error {
+func managedRun(ctx context.Context, args []string, preflight launchPreflight) error {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "configuration file")
@@ -43,6 +43,10 @@ func managedRun(ctx context.Context, args []string) error {
 	executable, err := exec.LookPath(command[0])
 	if err != nil {
 		return errors.New("client executable is unavailable")
+	}
+	// A new managed broker chooses its loopback port during startup.
+	if err := preflight(ctx, command, ""); err != nil {
+		return err
 	}
 	info, err := managed.Ensure(ctx, *path, config)
 	if err != nil {
