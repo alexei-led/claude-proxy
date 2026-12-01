@@ -204,8 +204,8 @@ func compileUpstream(configPath string, entry upstreamConfig) (*upstream, error)
 	if route.mode != codexMode && (entry.Auth.CredentialFile != "" || entry.Auth.Credential != "" || entry.Auth.CodexHome != "") {
 		return nil, errors.New("credential_file, credential and codex_home require codex_oauth")
 	}
-	if route.mode != authValarSSO && entry.Auth.GatewayBaseURL != "" {
-		return nil, errors.New("gateway_base_url requires valar_sso")
+	if route.mode != authValarSSO && route.mode != authBearer && entry.Auth.GatewayBaseURL != "" {
+		return nil, errors.New("gateway_base_url requires valar_sso or bearer")
 	}
 	switch route.mode {
 	case planMode:
@@ -222,6 +222,12 @@ func compileUpstream(configPath string, entry upstreamConfig) (*upstream, error)
 	case authBearer, authAPIKey:
 		if entry.Auth.KeyFile == "" {
 			return nil, errors.New("auth mode requires a key file")
+		}
+		if entry.Auth.GatewayBaseURL != "" {
+			if err = validValarGateway(entry); err != nil {
+				return nil, err
+			}
+			route.valarGateway = true
 		}
 		route.key, err = loadSecret(configPath, entry.Auth.KeyFile)
 	default:

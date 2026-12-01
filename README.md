@@ -32,7 +32,7 @@ flowchart TD
 
 ## API keys
 
-For a Valar work account, use Valar CLI SSO in a mixed profile. Connect [directly to Valar](docs/configuration.md#direct-valar-sso-for-work-models) or through a [trusted gateway](docs/configuration.md#trusted-valar-sso-gateway).
+For a Valar work account, use Valar CLI SSO in a mixed profile. Connect [directly to Valar](docs/configuration.md#direct-valar-sso-for-work-models) or through a [trusted gateway](docs/configuration.md#trusted-valar-gateway), which also accepts a Valar key.
 
 DeepSeek and other providers with an Anthropic Messages endpoint can use their own keys alongside both subscriptions. For GPT billed through a gateway, see the [OpenRouter key example](docs/chatgpt-plan.md#optional-api-keys). Direct OpenAI Platform API-key billing is currently unsupported. The built-in GPT route uses the ChatGPT plan grant.
 

@@ -207,9 +207,79 @@ func TestValarGatewayPrivateConfig(t *testing.T) {
 	}
 }
 
+func TestValarGatewayKey(t *testing.T) {
+	const valarKey = "vlr_fixture_gateway_key"
+	key := writeFixture(t, "valar-key", valarKey+"\n", 0o600)
+	tokens := make(chan string, 2)
+	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokens <- r.Header.Get("Authorization")
+		if r.URL.Path != "/gateway/v1/messages" || r.URL.RawQuery != "" {
+			t.Error("wrong gateway URL")
+		}
+		for key, want := range valarGatewayRoute {
+			if r.Header.Get(key) != want {
+				t.Errorf("wrong %s", key)
+			}
+		}
+		for _, k := range []string{localKeyHeader, "X-Test-Client", "X-Valar-Harness", "X-Valar-Client-Id"} {
+			if r.Header.Get(k) != "" {
+				t.Errorf("forwarded header %s", k)
+			}
+		}
+		if r.Header.Get("User-Agent") == "redirect" {
+			http.Redirect(w, r, "https://redirect.invalid/secret", http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer fake.Close()
+	base := fake.URL + "/gateway"
+	path := configFixture(t, func(s string) string {
+		return strings.NewReplacer("http://127.0.0.1:12345/native/messages", base+messagesPath, oauthFragment, `"mode":"bearer","key_file":"`+key+`","gateway_base_url":"`+base+`"`).Replace(s)
+	})
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestRelay(t, cfg)
+	pool := x509.NewCertPool()
+	pool.AddCert(fake.Certificate())
+	srv.transport.TLSClientConfig.RootCAs = pool
+	defer srv.transport.CloseIdleConnections()
+	invoke := func(path, agent string, want int) {
+		t.Helper()
+		r := request(http.MethodPost, path, planBody)
+		r.Header.Set("User-Agent", agent)
+		r.Header.Set("Authorization", "Bearer client-token")
+		r.Header.Set("X-Test-Client", "spoofed")
+		for key := range valarGatewayRoute {
+			r.Header.Set(key, "spoofed")
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != want || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), valarKey) || strings.Contains(w.Body.String(), "redirect.invalid") {
+			t.Errorf("unexpected response %d", w.Code)
+		}
+	}
+	invoke(messagesPath+"?other=value", "claude-cli", http.StatusOK)
+	invoke(messagesPath, "redirect", http.StatusBadGateway)
+	for range 2 {
+		select {
+		case got := <-tokens:
+			if got != "Bearer "+valarKey {
+				t.Error("wrong gateway authorization")
+			}
+		default:
+			t.Error("gateway request missing")
+		}
+	}
+	invoke(countTokensPath, "claude-cli", http.StatusNotFound)
+}
+
 func TestValarGatewayUnsafeConfig(t *testing.T) {
 	const gateway = "https://gateway.invalid"
 	const gatewayMessages = gateway + messagesPath
+	key := writeFixture(t, "valar-key", "dummy-valar-key\n", 0o600)
 	for _, tc := range []struct{ base, messages, count, mode string }{
 		{"http://127.0.0.1", "http://127.0.0.1/v1/messages", "", authValarSSO},
 		{"https://user@gateway.invalid", "https://user@gateway.invalid/v1/messages", "", authValarSSO},
@@ -221,11 +291,19 @@ func TestValarGatewayUnsafeConfig(t *testing.T) {
 		{gateway, "https://other.invalid/v1/messages", "", authValarSSO},
 		{gateway, gatewayMessages, gateway + countTokensPath, authValarSSO},
 		{gateway, gatewayMessages, "", "none"},
+		{gateway, gatewayMessages, "", authAPIKey},
+		{gateway + "/", gateway + "/" + messagesPath, "", authBearer},
+		{gateway, "https://other.invalid/v1/messages", "", authBearer},
+		{gateway, gatewayMessages, gateway + countTokensPath, authBearer},
 	} {
 		t.Run(tc.base+tc.mode+tc.messages+tc.count, func(t *testing.T) {
+			auth := `"mode":"` + tc.mode + `"`
+			if tc.mode == authBearer || tc.mode == authAPIKey {
+				auth += `,"key_file":"` + key + `"`
+			}
 			path := configFixture(t, func(s string) string {
 				s = strings.Replace(s, "http://127.0.0.1:12345/native/messages", tc.messages, 1)
-				s = strings.Replace(s, oauthFragment, `"mode":"`+tc.mode+`","gateway_base_url":"`+tc.base+`"`, 1)
+				s = strings.Replace(s, oauthFragment, auth+`,"gateway_base_url":"`+tc.base+`"`, 1)
 				if tc.count != "" {
 					s = strings.Replace(s, `"auth":`, `"count_tokens_url":"`+tc.count+`","auth":`, 1)
 				}
