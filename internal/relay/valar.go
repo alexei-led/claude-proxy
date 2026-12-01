@@ -27,16 +27,12 @@ type valarSession struct {
 // credentials out of the immutable configuration and read the private file
 // once per logical request so concurrent agents can pick up a new login.
 func valarConfigPath(config string, entry upstreamConfig) (string, error) {
-	base := entry.Auth.GatewayBaseURL
-	if base == "" {
+	if entry.Auth.GatewayBaseURL == "" {
 		if entry.MessagesURL != valarOrigin+messagesPath || (entry.CountTokensURL != "" && entry.CountTokensURL != valarOrigin+countTokensPath) {
 			return "", errors.New("valar_sso requires the public Valar Messages endpoint")
 		}
-	} else {
-		parsed, err := endpoint(base + messagesPath)
-		if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || strings.HasSuffix(base, "/") || parsed.EscapedPath() != parsed.Path || path.Clean(parsed.Path) != parsed.Path || entry.MessagesURL != base+messagesPath || entry.CountTokensURL != "" {
-			return "", errors.New("invalid trusted Valar gateway configuration")
-		}
+	} else if err := validValarGateway(entry); err != nil {
+		return "", err
 	}
 	path := entry.Auth.KeyFile
 	if path == "" {
@@ -49,6 +45,20 @@ func valarConfigPath(config string, entry upstreamConfig) (string, error) {
 		path = filepath.Join(filepath.Dir(config), path)
 	}
 	return filepath.Abs(path)
+}
+
+// valarGatewayRoute holds the request headers a trusted gateway reads to select Valar. Only the relay sets them.
+var valarGatewayRoute = map[string]string{"X-Dci-Gw-Upstream": "valar", "X-Valar-Completion-Window": "asap", "X-Dci-Gw-Version": "v2"}
+
+// validValarGateway accepts only an explicit HTTPS base whose Messages URL is that base plus /v1/messages.
+// The gateway's Valar route takes no token-count endpoint.
+func validValarGateway(entry upstreamConfig) error {
+	base := entry.Auth.GatewayBaseURL
+	parsed, err := endpoint(base + messagesPath)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || strings.HasSuffix(base, "/") || parsed.EscapedPath() != parsed.Path || path.Clean(parsed.Path) != parsed.Path || entry.MessagesURL != base+messagesPath || entry.CountTokensURL != "" {
+		return errors.New("invalid trusted Valar gateway configuration")
+	}
+	return nil
 }
 
 func readValarSession(path string) (valarSession, error) {

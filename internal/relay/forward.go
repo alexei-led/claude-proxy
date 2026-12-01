@@ -91,10 +91,11 @@ func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy 
 				// Only the validated, request-local Valar session supplies these headers.
 				session := pr.In.Context().Value(valarSessionKey{}).(valarSession)
 				session.authorize(pr.Out.Header, !route.valarGateway)
-				if route.valarGateway {
-					pr.Out.Header.Set("X-Dci-Gw-Upstream", "valar")
-					pr.Out.Header.Set("X-Valar-Completion-Window", "asap")
-					pr.Out.Header.Set("X-Dci-Gw-Version", "v2")
+			}
+			if route.valarGateway {
+				// Client copies of these were dropped above.
+				for key, value := range valarGatewayRoute {
+					pr.Out.Header.Set(key, value)
 				}
 			}
 			pr.Out.GetBody = nil

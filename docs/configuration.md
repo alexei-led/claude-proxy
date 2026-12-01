@@ -137,7 +137,7 @@ The label is not a model prefix.
 | `auth.credential_file` | For `codex_oauth`    | Codex or Pi `auth.json`; absolute, relative to configuration, or starting with `~/` |
 | `auth.credential`      | With a Pi file       | Provider key in the Pi `auth.json`, such as `openai-codex-work`                     |
 | `auth.codex_home`      | For `codex_oauth`    | Codex home directory containing `auth.json`                                         |
-| `auth.gateway_base_url` | For `valar_sso` only | Explicit trusted HTTPS gateway base URL                                             |
+| `auth.gateway_base_url` | For `valar_sso` or `bearer` | Explicit trusted HTTPS gateway base URL for Valar                           |
 | `retry`                | No                   | `{"max_attempts": N}`, see below                                                    |
 
 `retry.max_attempts` is the total number of tries per request, from 1 to 5. Omit `retry`, or use 1, for no retry. The relay re-sends only after an upstream 503 or 529 answer, or a failed connection dial, and waits 0.25 to 4 seconds between tries with jitter. It honors a `Retry-After`, in seconds or as an HTTP date, of up to 4 seconds and passes a longer one to the client. It never retries a timeout or a reset after the request was sent. The request log shows `retried ×N` and the cause of each retry, such as `(529,529)`. Each try gets its own `response_header_timeout`.
@@ -386,15 +386,29 @@ Without `auth.gateway_base_url`, the broker connects directly to Valar. It reads
 
 If the session expires or is revoked, run `valar login` again. Active brokers pick up the replacement on the next request. The CLI owns login and logout. The broker never stores a second copy on disk or exchanges a refresh token. This integration reads the CLI 1.1.78 file format; an incompatible credential format fails closed. To select a separate owner-private CLI configuration, set `auth.key_file` to its path. The file must be an owner-controlled regular file with mode `0600` or `0400`. A missing or locally ended sign-in returns 401; the gateway can also reject a session or a model.
 
-#### Trusted Valar SSO gateway
+#### Trusted Valar gateway
 
-The gateway receives the Valar SSO token and request data. Set `auth.gateway_base_url` only for an explicitly trusted gateway.
+A trusted gateway can carry Valar traffic for a `valar_sso` route or a `bearer` route that holds a Valar key. The gateway receives that credential and the request data. Set `auth.gateway_base_url` only for an explicitly trusted gateway.
 
 1. Use an owner-only configuration file with mode `0600` or `0400`.
 2. Use an HTTPS base URL without user information, a query, a fragment, a trailing slash, escaped path characters, or dot segments.
 3. Set `messages_url` to the exact base URL followed by `/v1/messages`.
 4. Do not set `count_tokens_url`.
 
-The relay sends `X-DCI-GW-Upstream: valar`, `X-Valar-Completion-Window: asap`, and `X-DCI-GW-Version: v2`. It discards client route headers, client authorization, and the client query. It does not send the optional Valar client ID. It rejects gateway redirects with a local 502 response. Direct Valar behavior does not change.
+```json
+{
+  "valar": {
+    "messages_url": "https://gateway.example.com/anthropic/v1/messages",
+    "auth": {
+      "mode": "bearer",
+      "key_file": "secrets/valar.key",
+      "gateway_base_url": "https://gateway.example.com/anthropic"
+    },
+    "retry": { "max_attempts": 3 }
+  }
+}
+```
+
+The relay sends `X-DCI-GW-Upstream: valar`, `X-Valar-Completion-Window: asap`, and `X-DCI-GW-Version: v2`. A `valar_sso` route authorizes with the current sign-in and a `bearer` route with its key. It discards client route headers, client authorization, and the client query. It does not send the optional Valar client ID. It rejects gateway redirects with a local 502 response. Direct Valar behavior does not change.
 
 [ValarCode SSO](https://docs.valarhq.ai/valarcode/sso) · [Valar direct routing](https://docs.valarhq.ai/valarcode/claude-code)
