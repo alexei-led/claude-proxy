@@ -45,10 +45,10 @@
       "upstream_model": "gpt-6.2-sol",
       "display_name": "Codex Work · Sol 6.2"
     },
-    "codex-work/gpt-6.2-astra": {
+    "codex-work/gpt-6.3-astra": {
       "upstream": "codex-work",
-      "upstream_model": "gpt-6.2-astra",
-      "display_name": "Codex Work · Astra 6.2"
+      "upstream_model": "gpt-6.3-astra",
+      "display_name": "Codex Work · Astra 6.3"
     },
     "codex-work/gpt-6.1-terra": {
       "upstream": "codex-work",
