@@ -133,12 +133,14 @@ sequenceDiagram
     P->>L: release
 ```
 
-The work-account catalog used in live verification lists these four models:
+The [credential reuse example](../examples/codex-reuse.json) maps these work models.
+Check your account's catalog before switching. [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+replaces Astra 6.2 in this example, not in existing profiles. The [earlier live checks](verification.md) used Astra 6.2.
 
 | Model     | Catalog slug    |
 | --------- | --------------- |
 | Sol 6.2   | `gpt-6.2-sol`   |
-| Astra 6.2 | `gpt-6.2-astra` |
+| Astra 6.3 | `gpt-6.3-astra` |
 | Terra 6.1 | `gpt-6.1-terra` |
 | Luna 6    | `gpt-6-luna`    |
 
