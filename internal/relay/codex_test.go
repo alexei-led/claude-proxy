@@ -202,6 +202,7 @@ func TestCodexRoute(t *testing.T) {
 	}
 	first := keyFor(t, body)
 	followUp := strings.TrimSuffix(body, `]}`) + `,{"role":"user","content":"follow-up"}]}`
+	followUp = strings.Replace(followUp, `\"session_id\"`, `\"agent_id\":\"different-agent\",\"session_id\"`, 1)
 	if second := keyFor(t, followUp); first == "" || second != first || strings.Contains(first, "synthetic-session") {
 		t.Fatal("successive requests did not share a non-empty opaque key")
 	}
@@ -213,12 +214,14 @@ func TestCodexRoute(t *testing.T) {
 		{"opaque user ID", `"metadata":{"user_id":"synthetic-person"},`},
 		{"malformed identity", `"metadata":{"user_id":"{\"session_id\":\"synthetic-session\""},`},
 		{"non-string session", `"metadata":{"user_id":"{\"session_id\":123}"},`},
-		{"duplicate metadata", metadata + `"metadata":null,`},
+		{"duplicate metadata", metadata + strings.Replace(metadata, "synthetic-session", "second-session", 1)},
 		{"mis-cased metadata", strings.Replace(metadata, `"metadata"`, `"Metadata"`, 1)},
-		{"duplicate user ID", `"metadata":{"user_id":"{\"session_id\":\"first\"}","user_id":null},`},
+		{"duplicate user ID", `"metadata":{"user_id":"{\"session_id\":\"first\"}","user_id":"{\"session_id\":\"second\"}"},`},
 		{"mis-cased user ID", strings.Replace(metadata, `"user_id"`, `"User_ID"`, 1)},
-		{"duplicate session", `"metadata":{"user_id":"{\"session_id\":\"first\",\"session_id\":null}"},`},
+		{"duplicate session", `"metadata":{"user_id":"{\"session_id\":\"first\",\"session_id\":\"second\"}"},`},
 		{"mis-cased session override", `"metadata":{"user_id":"{\"session_id\":\"first\",\"SESSION_ID\":\"second\"}"},`},
+		{"unpaired surrogate in user ID", strings.Replace(metadata, "synthetic-session", `\ud800`, 1)},
+		{"unpaired surrogate in session ID", strings.Replace(metadata, "synthetic-session", `\\ud801`, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if key := keyFor(t, strings.Replace(body, metadata, tc.metadata, 1)); key != "" {

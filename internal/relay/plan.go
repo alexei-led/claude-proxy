@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -77,16 +78,39 @@ func (m *cacheMember) add(want, key string, value json.RawMessage) {
 }
 
 func cacheString(raw []byte, key string) string {
-	members, ok := objectMembers(raw)
-	if !ok {
+	// Track just the identity member. The decoder validates Unicode even
+	// inside escaped strings and skips unrelated values without retaining them.
+	dec := jsontext.NewDecoder(bytes.NewReader(raw), jsontext.AllowDuplicateNames(true))
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '{' {
 		return ""
 	}
-	var field cacheMember
-	for _, m := range members {
-		field.add(key, m.key, m.value)
+	seen, value := false, ""
+	for dec.PeekKind() == '"' {
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return ""
+		}
+		name := tok.String()
+		if !strings.EqualFold(name, key) {
+			if dec.SkipValue() != nil {
+				return ""
+			}
+			continue
+		}
+		if seen || name != key {
+			return ""
+		}
+		seen = true
+		text, err := dec.ReadToken()
+		if err != nil || text.Kind() != '"' {
+			return ""
+		}
+		value = text.String()
 	}
-	var value string
-	if json.Unmarshal(field.value, &value) != nil {
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '}' {
+		return ""
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return ""
 	}
 	return value
