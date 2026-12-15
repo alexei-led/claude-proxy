@@ -182,7 +182,7 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		}
 		return
 	}
-	id, err := requestModel(body)
+	id, metadata, err := requestRouting(body)
 	if err != nil {
 		localError(w, http.StatusBadRequest)
 		return
@@ -205,7 +205,7 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 	}
 	if entry.upstream.mode == planMode || entry.upstream.mode == codexMode {
 		w.forwardedModel = modelLabel(entry.upstreamModel)
-		s.servePlan(w, r, id, entry, body)
+		s.servePlan(w, r, id, entry, body, metadata)
 		return
 	}
 	if entry.upstream.mode == authValarSSO {
@@ -317,46 +317,48 @@ func validCredentials(r *http.Request) bool {
 	return true
 }
 
-func requestModel(body []byte) (string, error) {
+func requestRouting(body []byte) (string, json.RawMessage, error) {
 	if !utf8.Valid(body) {
-		return "", errors.New("request must be valid UTF-8")
+		return "", nil, errors.New("request must be valid UTF-8")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	token, err := decoder.Token()
 	if err != nil || token != json.Delim('{') {
-		return "", errors.New("expected request object")
+		return "", nil, errors.New("expected request object")
 	}
 	id := ""
 	seen := false
+	var metadata cacheMember
 	for decoder.More() {
 		keyToken, keyErr := decoder.Token()
 		if keyErr != nil {
-			return "", errors.New("invalid request key")
+			return "", nil, errors.New("invalid request key")
 		}
 		key, ok := keyToken.(string)
 		if !ok {
-			return "", errors.New("invalid request key")
+			return "", nil, errors.New("invalid request key")
 		}
 		var value json.RawMessage
 		if err = decoder.Decode(&value); err != nil {
-			return "", errors.New("invalid request JSON")
+			return "", nil, errors.New("invalid request JSON")
 		}
 		if !strings.EqualFold(key, "model") {
+			metadata.add("metadata", key, value)
 			continue
 		}
 		if key != "model" || seen {
-			return "", errors.New("ambiguous model")
+			return "", nil, errors.New("ambiguous model")
 		}
 		seen = true
 		if err = json.Unmarshal(value, &id); err != nil || id == "" {
-			return "", errors.New("model must be a nonempty string")
+			return "", nil, errors.New("model must be a nonempty string")
 		}
 	}
 	if _, err = decoder.Token(); err != nil {
-		return "", errors.New("invalid request object")
+		return "", nil, errors.New("invalid request object")
 	}
 	if _, err = decoder.Token(); !errors.Is(err, io.EOF) || !seen {
-		return "", errors.New("expected exactly one model and object")
+		return "", nil, errors.New("expected exactly one model and object")
 	}
-	return id, nil
+	return id, metadata.value, nil
 }

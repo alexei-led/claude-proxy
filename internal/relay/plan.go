@@ -57,22 +57,53 @@ func planRequest(ctx context.Context, model string, original []byte, cacheKey st
 	return json.Marshal(fields)
 }
 
+// cacheMember accepts one exact name. Case variants or a duplicate make the
+// identity ambiguous without invalidating the rest of the request.
+type cacheMember struct {
+	seen  bool
+	value json.RawMessage
+}
+
+func (m *cacheMember) add(want, key string, value json.RawMessage) {
+	if !strings.EqualFold(key, want) {
+		return
+	}
+	if m.seen || key != want {
+		m.value = nil
+	} else {
+		m.value = value
+	}
+	m.seen = true
+}
+
+func cacheString(raw []byte, key string) string {
+	members, ok := objectMembers(raw)
+	if !ok {
+		return ""
+	}
+	var field cacheMember
+	for _, m := range members {
+		field.add(key, m.key, m.value)
+	}
+	var value string
+	if json.Unmarshal(field.value, &value) != nil {
+		return ""
+	}
+	return value
+}
+
 func (s *Server) codexCacheKey(metadata json.RawMessage, grant *chatgpt.CodexGrant) string {
 	if grant == nil {
 		return ""
 	}
-	var meta struct {
-		UserID string `json:"user_id"`
-	}
-	var identity struct {
-		SessionID string `json:"session_id"`
-	}
 	// An opaque user_id can identify a person, not a conversation.
-	if json.Unmarshal(metadata, &meta) != nil || json.Unmarshal([]byte(meta.UserID), &identity) != nil || strings.TrimSpace(identity.SessionID) == "" {
+	userID := cacheString(metadata, "user_id")
+	sessionID := cacheString([]byte(userID), "session_id")
+	if strings.TrimSpace(sessionID) == "" {
 		return ""
 	}
 	mac := hmac.New(sha256.New, []byte(s.cacheSalt))
-	_, _ = io.WriteString(mac, grant.HistoryScope+":"+identity.SessionID)
+	_, _ = io.WriteString(mac, grant.HistoryScope+":"+sessionID)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -89,11 +120,10 @@ func setCodexHeaders(req *http.Request, codex *chatgpt.CodexGrant, key string) {
 	req.Header.Set("User-Agent", "claude-proxy")
 }
 
-func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route model, body []byte) {
+func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route model, body []byte, metadata json.RawMessage) {
 	var args struct {
-		Stream   bool            `json:"stream"`
-		Messages []struct{}      `json:"messages"`
-		Metadata json.RawMessage `json:"metadata"`
+		Stream   bool       `json:"stream"`
+		Messages []struct{} `json:"messages"`
 	}
 	if json.Unmarshal(body, &args) != nil || len(args.Messages) == 0 {
 		localError(w, http.StatusBadRequest)
@@ -137,7 +167,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	}
 	prefix := planScopedPrefix + access.HistoryScope + ":"
 	body = rewritePlanHistory(body, prefix)
-	cacheKey := s.codexCacheKey(args.Metadata, codex)
+	cacheKey := s.codexCacheKey(metadata, codex)
 	converted, err := planRequest(r.Context(), route.upstreamModel, body, cacheKey)
 	if err != nil {
 		localError(w, http.StatusBadRequest)
