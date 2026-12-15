@@ -55,6 +55,7 @@ type upstreamConfig struct {
 }
 type modelConfig struct {
 	UpstreamModel *string `json:"upstream_model,omitempty"`
+	ServiceTier   *string `json:"service_tier,omitempty"`
 	Upstream      string  `json:"upstream"`
 	DisplayName   string  `json:"display_name,omitempty"`
 }
@@ -89,6 +90,7 @@ type upstream struct {
 }
 type model struct {
 	upstreamModel string
+	serviceTier   string
 	upstream      *upstream
 	label         string
 	displayName   string
@@ -163,7 +165,11 @@ func LoadConfig(path string) (*Config, error) {
 				return nil, errors.New("upstream_model requires a plan route and valid model IDs")
 			}
 		}
-		config.models[id] = model{upstreamModel: upstreamID, upstream: route, label: entry.Upstream, displayName: entry.DisplayName}
+		var tier string
+		if entry.ServiceTier != nil {
+			tier = *entry.ServiceTier
+		}
+		config.models[id] = model{upstreamModel: upstreamID, serviceTier: tier, upstream: route, label: entry.Upstream, displayName: entry.DisplayName}
 	}
 	keys := make(map[string]string, len(compiled))
 	for name, entry := range compiled {
@@ -357,6 +363,11 @@ func readConfig(path string) (fileConfig, error) {
 	if _, err := runtimeSettings(raw.Runtime); err != nil {
 		return fileConfig{}, err
 	}
+	for _, model := range raw.Models {
+		if model.ServiceTier != nil && (raw.Upstreams[model.Upstream].Auth.Mode != codexMode || *model.ServiceTier != "priority") {
+			return fileConfig{}, errors.New("service_tier requires a Codex route and the value priority")
+		}
+	}
 	return raw, nil
 }
 
@@ -479,7 +490,7 @@ func validateConfigJSON(body []byte) error {
 	}
 	for _, v := range models {
 		entry, isObject := v.(map[string]any)
-		if !isObject || !onlyFields(entry, "upstream", "display_name", "upstream_model") {
+		if !isObject || !onlyFields(entry, "upstream", "display_name", "upstream_model", "service_tier") {
 			return errors.New("unknown model fields")
 		}
 	}

@@ -42,7 +42,7 @@ func TestPlanHistoryCrossProviderToolTurn(t *testing.T) {
 	if !strings.Contains(history, planScopedPrefix+"one:"+sig) {
 		t.Fatal("Codex output was not namespaced")
 	}
-	converted, err := planRequest(t.Context(), testModel, rewritePlanHistory([]byte(history), planScopedPrefix+"one:"), "")
+	converted, err := planRequest(t.Context(), testModel, rewritePlanHistory([]byte(history), planScopedPrefix+"one:"), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

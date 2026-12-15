@@ -52,17 +52,18 @@ func codexCLIStore(t *testing.T, access string) string {
 	return string(body)
 }
 
-func codexConfig(t *testing.T, auth string) string {
+func codexConfig(t *testing.T, auth string, extraModels ...string) string {
 	t.Helper()
-	return codexConfigAt(t, codexEndpoint, auth)
+	return codexConfigAt(t, codexEndpoint, auth, extraModels...)
 }
 
-func codexConfigAt(t *testing.T, endpoint, auth string) string {
+func codexConfigAt(t *testing.T, endpoint, auth string, extraModels ...string) string {
 	t.Helper()
 	return configFixture(t, func(s string) string {
+		models := append([]string{`"gpt":{"upstream":"codex","upstream_model":"exact-model"}`}, extraModels...)
 		return strings.NewReplacer(
 			`"upstreams":{`, `"upstreams":{"codex":{"messages_url":"`+endpoint+`","auth":`+auth+`},`,
-			`"models":{`, `"models":{"gpt":{"upstream":"codex","upstream_model":"exact-model"},`,
+			`"models":{`, `"models":{`+strings.Join(models, ",")+`,`,
 		).Replace(s)
 	})
 }
@@ -110,6 +111,26 @@ func TestCodexConfig(t *testing.T) {
 			}
 		})
 	}
+	const codexUpstream = "codex"
+	for _, tc := range []struct{ name, upstream, tier string }{
+		{"unknown tier", codexUpstream, `"flex"`},
+		{"Fast label is not the wire value", codexUpstream, `"fast"`},
+		{"empty tier", codexUpstream, `""`},
+		{"null tier", codexUpstream, "null"},
+		{"non-string tier", codexUpstream, "1"},
+		{"native route with tier", "native", `"priority"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			modelEntry := `"with-tier":{"upstream":"` + tc.upstream + `","service_tier":` + tc.tier + `}`
+			path := codexConfig(t, valid[0].auth, modelEntry)
+			if _, err := LoadConfig(path); err == nil {
+				t.Error("server accepted an invalid service tier")
+			}
+			if _, err := LoadClientConfig(path); err == nil {
+				t.Error("client accepted an invalid service tier")
+			}
+		})
+	}
 	t.Run("native route rejects codex fields", func(t *testing.T) {
 		path := configFixture(t, func(s string) string {
 			return strings.Replace(s, oauthFragment, `"mode":"none","credential_file":"`+file+`"`, 1)
@@ -126,12 +147,17 @@ func TestCodexRoute(t *testing.T) {
 	t.Cleanup(func() { codexEndpoint = previous })
 	access := codexToken(t, time.Now().Add(time.Hour))
 	file := writeFixture(t, "auth.json", codexCLIStore(t, access), 0o600)
-	config, err := LoadConfig(codexConfig(t, `{"mode":"codex_oauth","credential_file":"`+file+`"}`))
+	config, err := LoadConfig(codexConfig(t, `{"mode":"codex_oauth","credential_file":"`+file+`"}`,
+		`"gpt-fast":{"upstream":"codex","upstream_model":"exact-model","service_tier":"priority"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := newTestRelay(t, config)
-	keys := make(chan string, 4)
+	type capturedRequest struct {
+		key  string
+		tier json.RawMessage
+	}
+	captured := make(chan capturedRequest, 1)
 	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/backend-api/codex/responses" {
 			t.Errorf("path = %s", r.URL.Path)
@@ -145,6 +171,7 @@ func TestCodexRoute(t *testing.T) {
 		}
 		var payload struct {
 			CacheKey json.RawMessage `json:"prompt_cache_key"`
+			Tier     json.RawMessage `json:"service_tier"`
 		}
 		if err := json.Unmarshal(body, &payload); err != nil {
 			t.Error(err)
@@ -161,7 +188,7 @@ func TestCodexRoute(t *testing.T) {
 		if strings.Contains(string(body), `"metadata":`) || strings.Contains(string(body), "untrusted-key") {
 			t.Error("client metadata or caller-supplied key leaked to Codex")
 		}
-		keys <- key
+		captured <- capturedRequest{key: key, tier: payload.Tier}
 		for _, want := range []string{`"store":false`, `"stream":true`, `"model":"exact-model"`} {
 			if !strings.Contains(string(body), want) {
 				t.Errorf("missing %s in %s", want, body)
@@ -183,23 +210,32 @@ func TestCodexRoute(t *testing.T) {
 	t.Cleanup(server.transport.CloseIdleConnections)
 
 	const metadata = `"metadata":{"user_id":"{\"session_id\":\"synthetic-session\"}"},`
-	body := strings.Replace(planBody, "{", `{"stream":true,"prompt_cache_key":"untrusted-key",`+metadata, 1)
+	body := strings.Replace(planBody, "{", `{"stream":true,"prompt_cache_key":"untrusted-key","service_tier":"priority",`+metadata, 1)
 	body = strings.Replace(body, testModel, "gpt", 1)
-	keyFor := func(t *testing.T, body string) string {
+	send := func(t *testing.T, body, modelID, tierJSON string) string {
 		t.Helper()
 		recorder := httptest.NewRecorder()
 		server.ServeHTTP(recorder, request(http.MethodPost, messagesPath, body))
-		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "message_stop") || !strings.Contains(recorder.Body.String(), `"model":"gpt"`) || !strings.Contains(recorder.Body.String(), `"cache_read_input_tokens":800`) {
+		var observed capturedRequest
+		select {
+		case observed = <-captured:
+		default:
+			t.Fatalf("request did not reach Codex: status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "message_stop") || !strings.Contains(recorder.Body.String(), `"model":"`+modelID+`"`) || !strings.Contains(recorder.Body.String(), `"cache_read_input_tokens":800`) {
 			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 		}
-		select {
-		case key := <-keys:
-			return key
-		default:
-			t.Fatal("request did not reach Codex")
-			return ""
-		}
+		assertCodexServiceTier(t, observed.tier, tierJSON)
+		return observed.key
 	}
+	keyFor := func(t *testing.T, body string) string {
+		t.Helper()
+		return send(t, body, "gpt", "")
+	}
+	t.Run("Fast alias", func(t *testing.T) {
+		fast := strings.NewReplacer(`"model":"gpt"`, `"model":"gpt-fast"`, `"service_tier":"priority"`, `"service_tier":"flex"`).Replace(body)
+		_ = send(t, fast, "gpt-fast", `"priority"`)
+	})
 	first := keyFor(t, body)
 	followUp := strings.TrimSuffix(body, `]}`) + `,{"role":"user","content":"follow-up"}]}`
 	followUp = strings.Replace(followUp, `\"session_id\"`, `\"agent_id\":\"different-agent\",\"session_id\"`, 1)
@@ -228,6 +264,13 @@ func TestCodexRoute(t *testing.T) {
 				t.Fatal("unstable metadata produced a cache key")
 			}
 		})
+	}
+}
+
+func assertCodexServiceTier(t *testing.T, actual json.RawMessage, want string) {
+	t.Helper()
+	if string(actual) != want {
+		t.Fatalf("upstream service tier = %s, want %s", actual, want)
 	}
 }
 

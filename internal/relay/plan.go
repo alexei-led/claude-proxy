@@ -35,7 +35,7 @@ const (
 )
 
 // planRequest constrains the converter output to fields accepted for plan usage.
-func planRequest(ctx context.Context, model string, original []byte, cacheKey string) ([]byte, error) {
+func planRequest(ctx context.Context, model string, original []byte, cacheKey, serviceTier string) ([]byte, error) {
 	env := builtin.Registry().TranslateRequestEnvelope(ctx, translator.FormatClaude, translator.FormatCodex, translator.RequestEnvelope{Model: model, Body: original, Stream: true})
 	if env.Err != nil {
 		return nil, env.Err
@@ -54,6 +54,10 @@ func planRequest(ctx context.Context, model string, original []byte, cacheKey st
 	// Add only the relay-generated key, never a caller or translator value.
 	if cacheKey != "" {
 		fields["prompt_cache_key"], _ = json.Marshal(cacheKey)
+	}
+	// Like the cache key, the tier comes from the relay, not client input.
+	if serviceTier != "" {
+		fields["service_tier"], _ = json.Marshal(serviceTier)
 	}
 	return json.Marshal(fields)
 }
@@ -192,7 +196,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	prefix := planScopedPrefix + access.HistoryScope + ":"
 	body = rewritePlanHistory(body, prefix)
 	cacheKey := s.codexCacheKey(metadata, codex)
-	converted, err := planRequest(r.Context(), route.upstreamModel, body, cacheKey)
+	converted, err := planRequest(r.Context(), route.upstreamModel, body, cacheKey, route.serviceTier)
 	if err != nil {
 		localError(w, http.StatusBadRequest)
 		return
