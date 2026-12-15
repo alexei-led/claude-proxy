@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alexei-led/claude-proxy/internal/chatgpt"
 )
 
 const (
@@ -129,6 +131,7 @@ func TestCodexRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := newTestRelay(t, config)
+	keys := make(chan string, 4)
 	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/backend-api/codex/responses" {
 			t.Errorf("path = %s", r.URL.Path)
@@ -140,6 +143,25 @@ func TestCodexRoute(t *testing.T) {
 		if readErr != nil {
 			t.Error(readErr)
 		}
+		var payload struct {
+			CacheKey json.RawMessage `json:"prompt_cache_key"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Error(err)
+		}
+		key := ""
+		sessions := r.Header.Values("Session-Id")
+		if payload.CacheKey == nil {
+			if len(sessions) != 0 {
+				t.Error("session header must be omitted when the cache key is absent")
+			}
+		} else if json.Unmarshal(payload.CacheKey, &key) != nil || key == "" || len(sessions) != 1 || sessions[0] != key {
+			t.Error("expected the same non-empty key in the body and session header")
+		}
+		if strings.Contains(string(body), `"metadata":`) || strings.Contains(string(body), "untrusted-key") {
+			t.Error("client metadata or caller-supplied key leaked to Codex")
+		}
+		keys <- key
 		for _, want := range []string{`"store":false`, `"stream":true`, `"model":"exact-model"`} {
 			if !strings.Contains(string(body), want) {
 				t.Errorf("missing %s in %s", want, body)
@@ -147,7 +169,7 @@ func TestCodexRoute(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: "+`{"type":"response.created","response":{"id":"resp_test","model":"exact-model"}}`+"\n\n")
-		_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","response":{"id":"resp_test","model":"exact-model","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n")
+		_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","response":{"id":"resp_test","model":"exact-model","usage":{"input_tokens":1000,"output_tokens":10,"input_tokens_details":{"cached_tokens":800}},"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n")
 	}))
 	t.Cleanup(fake.Close)
 	pool := x509.NewCertPool()
@@ -160,12 +182,72 @@ func TestCodexRoute(t *testing.T) {
 	}
 	t.Cleanup(server.transport.CloseIdleConnections)
 
-	body := strings.Replace(planBody, "{", `{"stream":true,`, 1)
+	const metadata = `"metadata":{"user_id":"{\"session_id\":\"synthetic-session\"}"},`
+	body := strings.Replace(planBody, "{", `{"stream":true,"prompt_cache_key":"untrusted-key",`+metadata, 1)
 	body = strings.Replace(body, testModel, "gpt", 1)
-	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, request(http.MethodPost, messagesPath, body))
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "message_stop") || !strings.Contains(recorder.Body.String(), `"model":"gpt"`) {
-		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	keyFor := func(t *testing.T, body string) string {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, request(http.MethodPost, messagesPath, body))
+		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "message_stop") || !strings.Contains(recorder.Body.String(), `"model":"gpt"`) || !strings.Contains(recorder.Body.String(), `"cache_read_input_tokens":800`) {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		select {
+		case key := <-keys:
+			return key
+		default:
+			t.Fatal("request did not reach Codex")
+			return ""
+		}
+	}
+	first := keyFor(t, body)
+	followUp := strings.TrimSuffix(body, `]}`) + `,{"role":"user","content":"follow-up"}]}`
+	followUp = strings.Replace(followUp, `\"session_id\"`, `\"agent_id\":\"different-agent\",\"session_id\"`, 1)
+	if second := keyFor(t, followUp); first == "" || second != first || strings.Contains(first, "synthetic-session") {
+		t.Fatal("successive requests did not share a non-empty opaque key")
+	}
+	if other := keyFor(t, strings.Replace(body, "synthetic-session", "another-session", 1)); other == "" || other == first {
+		t.Fatal("a different session did not receive a distinct key")
+	}
+	for _, tc := range []struct{ name, metadata string }{
+		{"missing metadata", ""},
+		{"opaque user ID", `"metadata":{"user_id":"synthetic-person"},`},
+		{"malformed identity", `"metadata":{"user_id":"{\"session_id\":\"synthetic-session\""},`},
+		{"non-string session", `"metadata":{"user_id":"{\"session_id\":123}"},`},
+		{"duplicate metadata", metadata + strings.Replace(metadata, "synthetic-session", "second-session", 1)},
+		{"mis-cased metadata", strings.Replace(metadata, `"metadata"`, `"Metadata"`, 1)},
+		{"duplicate user ID", `"metadata":{"user_id":"{\"session_id\":\"first\"}","user_id":"{\"session_id\":\"second\"}"},`},
+		{"mis-cased user ID", strings.Replace(metadata, `"user_id"`, `"User_ID"`, 1)},
+		{"duplicate session", `"metadata":{"user_id":"{\"session_id\":\"first\",\"session_id\":\"second\"}"},`},
+		{"mis-cased session override", `"metadata":{"user_id":"{\"session_id\":\"first\",\"SESSION_ID\":\"second\"}"},`},
+		{"unpaired surrogate in user ID", strings.Replace(metadata, "synthetic-session", `\ud800`, 1)},
+		{"unpaired surrogate in session ID", strings.Replace(metadata, "synthetic-session", `\\ud801`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if key := keyFor(t, strings.Replace(body, metadata, tc.metadata, 1)); key != "" {
+				t.Fatal("unstable metadata produced a cache key")
+			}
+		})
+	}
+}
+
+func TestCodexCacheNamespace(t *testing.T) {
+	cfg := testConfig(t)
+	initial := newTestRelay(t, cfg)
+	next := newTestRelay(t, cfg)
+	metadata := json.RawMessage(`{"user_id":"{\"session_id\":\"fixed-session\"}"}`)
+	grant := &chatgpt.CodexGrant{HistoryScope: "first-credential"}
+	first := initial.codexCacheKey(metadata, grant)
+	if first == "" || next.codexCacheKey(metadata, grant) == first {
+		t.Fatal("fresh relays must use distinct cache namespaces")
+	}
+	if initial.codexCacheKey(metadata, &chatgpt.CodexGrant{HistoryScope: "second-credential"}) == first {
+		t.Fatal("different credentials must use distinct cache namespaces")
+	}
+	reload := NewReloadableServer(t.Context(), initial)
+	defer reload.Close()
+	if !reload.ReplaceIfIdle(t.Context(), next) || next.codexCacheKey(metadata, grant) != first {
+		t.Fatal("compatible reload did not retain the cache namespace")
 	}
 }
 

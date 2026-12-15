@@ -49,6 +49,7 @@ func TestCrossProviderTurns(t *testing.T) {
 					t.Fatal(marshalErr)
 				}
 				body := strings.Replace(string(fixture), `"model": "exact-model"`, `"model": `+string(encoded), 1)
+				body = strings.Replace(body, `"synthetic-fixture"`, `"{\"session_id\":\"native-session\"}"`, 1)
 				req := networkRequest(t, local.URL, messagesPath+"?beta=true", body)
 				req.Host = config.listen
 				req.Header.Set(localKeyHeader, config.token)
@@ -77,6 +78,9 @@ func TestCrossProviderTurns(t *testing.T) {
 				}
 				if captured.header.Get("Authorization") != wantAuth || captured.header.Get("X-Api-Key") != wantKey {
 					t.Fatal("wrong profile/provider credential")
+				}
+				if captured.header.Get("Session-Id") != "" {
+					t.Fatal("native request gained a Codex session header")
 				}
 				if captured.header.Get(localKeyHeader) != "" {
 					t.Fatal("local token leaked")
