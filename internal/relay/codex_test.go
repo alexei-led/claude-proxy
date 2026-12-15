@@ -122,8 +122,12 @@ func TestCodexConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			modelEntry := `"with-tier":{"upstream":"` + tc.upstream + `","service_tier":` + tc.tier + `}`
-			if _, err := LoadConfig(codexConfig(t, valid[0].auth, modelEntry)); err == nil {
-				t.Fatal("invalid service tier configuration accepted")
+			path := codexConfig(t, valid[0].auth, modelEntry)
+			if _, err := LoadConfig(path); err == nil {
+				t.Error("server accepted an invalid service tier")
+			}
+			if _, err := LoadClientConfig(path); err == nil {
+				t.Error("client accepted an invalid service tier")
 			}
 		})
 	}
@@ -206,30 +210,31 @@ func TestCodexRoute(t *testing.T) {
 	t.Cleanup(server.transport.CloseIdleConnections)
 
 	const metadata = `"metadata":{"user_id":"{\"session_id\":\"synthetic-session\"}"},`
-	body := strings.Replace(planBody, "{", `{"stream":true,"prompt_cache_key":"untrusted-key","service_tier":"flex",`+metadata, 1)
+	body := strings.Replace(planBody, "{", `{"stream":true,"prompt_cache_key":"untrusted-key","service_tier":"priority",`+metadata, 1)
 	body = strings.Replace(body, testModel, "gpt", 1)
 	send := func(t *testing.T, body, modelID, tierJSON string) string {
 		t.Helper()
 		recorder := httptest.NewRecorder()
 		server.ServeHTTP(recorder, request(http.MethodPost, messagesPath, body))
+		var observed capturedRequest
+		select {
+		case observed = <-captured:
+		default:
+			t.Fatalf("request did not reach Codex: status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
 		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "message_stop") || !strings.Contains(recorder.Body.String(), `"model":"`+modelID+`"`) || !strings.Contains(recorder.Body.String(), `"cache_read_input_tokens":800`) {
 			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 		}
-		select {
-		case observed := <-captured:
-			assertCodexServiceTier(t, observed.tier, tierJSON)
-			return observed.key
-		default:
-			t.Fatal("request did not reach Codex")
-			return ""
-		}
+		assertCodexServiceTier(t, observed.tier, tierJSON)
+		return observed.key
 	}
 	keyFor := func(t *testing.T, body string) string {
 		t.Helper()
 		return send(t, body, "gpt", "")
 	}
 	t.Run("Fast alias", func(t *testing.T) {
-		_ = send(t, strings.Replace(body, `"model":"gpt"`, `"model":"gpt-fast"`, 1), "gpt-fast", `"priority"`)
+		fast := strings.NewReplacer(`"model":"gpt"`, `"model":"gpt-fast"`, `"service_tier":"priority"`, `"service_tier":"flex"`).Replace(body)
+		_ = send(t, fast, "gpt-fast", `"priority"`)
 	})
 	first := keyFor(t, body)
 	followUp := strings.TrimSuffix(body, `]}`) + `,{"role":"user","content":"follow-up"}]}`

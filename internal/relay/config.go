@@ -168,9 +168,6 @@ func LoadConfig(path string) (*Config, error) {
 		var tier string
 		if entry.ServiceTier != nil {
 			tier = *entry.ServiceTier
-			if route.mode != codexMode || tier != "priority" {
-				return nil, errors.New("service_tier requires a Codex route and the value priority")
-			}
 		}
 		config.models[id] = model{upstreamModel: upstreamID, serviceTier: tier, upstream: route, label: entry.Upstream, displayName: entry.DisplayName}
 	}
@@ -365,6 +362,11 @@ func readConfig(path string) (fileConfig, error) {
 	}
 	if _, err := runtimeSettings(raw.Runtime); err != nil {
 		return fileConfig{}, err
+	}
+	for _, model := range raw.Models {
+		if model.ServiceTier != nil && (raw.Upstreams[model.Upstream].Auth.Mode != codexMode || *model.ServiceTier != "priority") {
+			return fileConfig{}, errors.New("service_tier requires a Codex route and the value priority")
+		}
 	}
 	return raw, nil
 }
