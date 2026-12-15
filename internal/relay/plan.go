@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,7 +34,7 @@ const (
 )
 
 // planRequest constrains the converter output to fields accepted for plan usage.
-func planRequest(ctx context.Context, model string, original []byte) ([]byte, error) {
+func planRequest(ctx context.Context, model string, original []byte, cacheKey string) ([]byte, error) {
 	env := builtin.Registry().TranslateRequestEnvelope(ctx, translator.FormatClaude, translator.FormatCodex, translator.RequestEnvelope{Model: model, Body: original, Stream: true})
 	if env.Err != nil {
 		return nil, env.Err
@@ -47,13 +50,50 @@ func planRequest(ctx context.Context, model string, original []byte) ([]byte, er
 			delete(fields, key)
 		}
 	}
+	// Add only the relay-generated key, never a caller or translator value.
+	if cacheKey != "" {
+		fields["prompt_cache_key"], _ = json.Marshal(cacheKey)
+	}
 	return json.Marshal(fields)
+}
+
+func (s *Server) codexCacheKey(metadata json.RawMessage, grant *chatgpt.CodexGrant) string {
+	if grant == nil {
+		return ""
+	}
+	var meta struct {
+		UserID string `json:"user_id"`
+	}
+	var identity struct {
+		SessionID string `json:"session_id"`
+	}
+	// An opaque user_id can identify a person, not a conversation.
+	if json.Unmarshal(metadata, &meta) != nil || json.Unmarshal([]byte(meta.UserID), &identity) != nil || strings.TrimSpace(identity.SessionID) == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(s.cacheSalt))
+	_, _ = io.WriteString(mac, grant.HistoryScope+":"+identity.SessionID)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func setCodexHeaders(req *http.Request, codex *chatgpt.CodexGrant, key string) {
+	if codex == nil {
+		return
+	}
+	req.Header.Set("Chatgpt-Account-Id", codex.AccountID)
+	if key != "" {
+		req.Header.Set("Session-Id", key)
+	}
+	req.Header.Set("Originator", "claude-proxy")
+	req.Header.Set("Openai-Beta", "responses=experimental")
+	req.Header.Set("User-Agent", "claude-proxy")
 }
 
 func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route model, body []byte) {
 	var args struct {
-		Stream   bool       `json:"stream"`
-		Messages []struct{} `json:"messages"`
+		Stream   bool            `json:"stream"`
+		Messages []struct{}      `json:"messages"`
+		Metadata json.RawMessage `json:"metadata"`
 	}
 	if json.Unmarshal(body, &args) != nil || len(args.Messages) == 0 {
 		localError(w, http.StatusBadRequest)
@@ -97,7 +137,8 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	}
 	prefix := planScopedPrefix + access.HistoryScope + ":"
 	body = rewritePlanHistory(body, prefix)
-	converted, err := planRequest(r.Context(), route.upstreamModel, body)
+	cacheKey := s.codexCacheKey(args.Metadata, codex)
+	converted, err := planRequest(r.Context(), route.upstreamModel, body, cacheKey)
 	if err != nil {
 		localError(w, http.StatusBadRequest)
 		return
@@ -111,12 +152,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+access.Token)
-	if codex != nil {
-		req.Header.Set("Chatgpt-Account-Id", codex.AccountID)
-		req.Header.Set("Originator", "claude-proxy")
-		req.Header.Set("Openai-Beta", "responses=experimental")
-		req.Header.Set("User-Agent", "claude-proxy")
-	}
+	setCodexHeaders(req, codex, cacheKey)
 	if id != route.upstreamModel {
 		w.planAlias = id
 	}

@@ -176,6 +176,8 @@ It removes this header before the upstream request.
 | `chatgpt_plan`      | None                     | Access token obtained from the selected plan registration       |
 | `codex_oauth`       | None                     | Access token reused from an existing Codex CLI or Pi credential |
 
+For `codex_oauth`, recognized Claude session metadata produces a relay-scoped cache key. The key changes when the relay restarts. Without a recognized session ID, no cache key is sent. Cache hits depend on the upstream provider.
+
 `codex_oauth` requires `https://chatgpt.com/backend-api/codex/responses` and exactly one of `credential_file` or `codex_home`. `codex_home` names a directory containing `auth.json`; use it for separate homes such as `~/.codex` and `~/.codex-work`. `credential_file` names an `auth.json` directly; add `credential` to select a Pi provider key such as `openai-codex-work`. Add as many upstreams as you have credentials. The file must be owner-controlled, mode `0600` or `0400`, and not a symlink. When the access token is close to expiry, the proxy refreshes under the same file lock as Codex or Pi and writes the rotated tokens back. A read-only file is not renewed.
 
 `oauth_passthrough` routes retain the client protocol, app and organization context.

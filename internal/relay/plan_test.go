@@ -37,6 +37,13 @@ func planRegistration(t *testing.T, access string) string {
 	return dir
 }
 
+func assertNoCodexCacheIdentity(t *testing.T, r *http.Request, body []byte) {
+	t.Helper()
+	if r.Header.Get("Session-Id") != "" || strings.Contains(string(body), `"prompt_cache_key":`) {
+		t.Error("Codex cache identity sent to chatgpt_plan")
+	}
+}
+
 func TestPlanRoute(t *testing.T) {
 	personal := planRegistration(t, "dummy-plan")
 	work := planRegistration(t, "dummy-work")
@@ -95,6 +102,7 @@ func TestPlanRoute(t *testing.T) {
 		if strings.Contains(string(body), "max_output_tokens") {
 			t.Error("plan-incompatible field")
 		}
+		assertNoCodexCacheIdentity(t, r, body)
 		_, _ = io.WriteString(w, "data: "+`{"type":"response.created","response":{"id":"resp_test","model":"exact-model"}}`+"\n\n")
 		_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","response":{"id":"resp_test","model":"exact-model","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n")
 	}))
@@ -146,7 +154,7 @@ func TestPlanRoute(t *testing.T) {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			t.Parallel()
 			alias := "personal/gpt"
-			body := planBody
+			body := strings.Replace(planBody, "{", `{"metadata":{"user_id":"{\"session_id\":\"plan-session\"}"},`, 1)
 			if i >= 2 {
 				alias = "work/gpt"
 				body = strings.Replace(body, "module example", "work-agent", 1)

@@ -58,7 +58,7 @@ Both modes translate Anthropic Messages to OpenAI Responses with the same embedd
 | `chatgpt_plan` | SIWC registration created by `codex-login` | `https://api.openai.com/v1/responses`             | Personal grants that consent to the dynamic agent |
 | `codex_oauth`  | Existing Codex CLI or Pi `auth.json`       | `https://chatgpt.com/backend-api/codex/responses` | Personal and work grants; the Codex client        |
 
-`codex_oauth` adds `Chatgpt-Account-Id`, `Originator` and `OpenAI-Beta` headers. Its credential file is read for every request; an expiring token is refreshed under the owning tool's write lock and written back before use. The lock serializes writes, not the owner's own network exchange. A read-only file is served until expiry and never rewritten.
+`codex_oauth` adds `Chatgpt-Account-Id`, `Originator` and `OpenAI-Beta` headers. When the JSON string in `metadata.user_id` contains a `session_id`, it sends the same opaque key as `prompt_cache_key` and the `Session-Id` header. The key is scoped to the relay and Codex credential. A compatible configuration reload keeps that scope; a relay restart changes it. Subagents with the same session ID share the key. An opaque user ID or malformed metadata does not supply a cache key. Its credential file is read for every request; an expiring token is refreshed under the owning tool's write lock and written back before use. The lock serializes writes, not the owner's own network exchange. A read-only file is served until expiry and never rewritten.
 
 ## Components
 

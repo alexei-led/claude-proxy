@@ -44,6 +44,7 @@ type Server struct {
 	trackingUncertain bool
 	catalog           []byte
 	stats             *stats
+	cacheSalt         string
 	// statsEvery is how often a traffic summary is logged; tests shorten it.
 	statsEvery time.Duration
 }
@@ -53,7 +54,7 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 	server := &Server{
 		config: config, logger: logger, transport: newTransport(config.MaxInflight(), config.ResponseHeaderWait()),
 		proxies: make(map[*url.URL]*httputil.ReverseProxy), slots: make(chan struct{}, config.MaxInflight()),
-		catalog: catalog(config), stats: newStats(time.Now()), statsEvery: statsInterval,
+		catalog: catalog(config), stats: newStats(time.Now()), statsEvery: statsInterval, cacheSalt: rand.Text(),
 	}
 	for _, entry := range config.models {
 		route := entry.upstream

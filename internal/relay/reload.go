@@ -34,6 +34,8 @@ func (s *ReloadableServer) ReplaceIfIdle(ctx context.Context, next *Server) bool
 		return false
 	}
 	previous, stop := s.current, s.stopStats
+	// A compatible reload keeps the relay's cache namespace for connected clients.
+	next.cacheSalt = previous.cacheSalt
 	s.current, s.stopStats = next, next.startStats(ctx)
 	s.gate.Unlock()
 	stop()
