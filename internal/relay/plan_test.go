@@ -37,10 +37,27 @@ func planRegistration(t *testing.T, access string) string {
 	return dir
 }
 
-func assertNoCodexCacheIdentity(t *testing.T, r *http.Request, body []byte) {
+func assertNoCodexFields(t *testing.T, r *http.Request, body []byte) {
 	t.Helper()
 	if r.Header.Get("Session-Id") != "" || strings.Contains(string(body), `"prompt_cache_key":`) {
 		t.Error("Codex cache identity sent to chatgpt_plan")
+	}
+	if strings.Contains(string(body), `"service_tier":`) {
+		t.Error("Codex service tier sent to chatgpt_plan")
+	}
+}
+
+func TestPlanRouteRejectsServiceTier(t *testing.T) {
+	dir := planRegistration(t, "dummy-plan")
+	path := configFixture(t, func(s string) string {
+		return strings.NewReplacer(
+			"http://127.0.0.1:12345/native/messages", planEndpoint,
+			oauthFragment, `"mode":"chatgpt_plan","account_dir":"`+dir+`"`,
+			nativeReference, nativeReference+`,"service_tier":"priority"`,
+		).Replace(s)
+	})
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("ChatGPT plan accepted a Codex tier")
 	}
 }
 
@@ -102,7 +119,7 @@ func TestPlanRoute(t *testing.T) {
 		if strings.Contains(string(body), "max_output_tokens") {
 			t.Error("plan-incompatible field")
 		}
-		assertNoCodexCacheIdentity(t, r, body)
+		assertNoCodexFields(t, r, body)
 		_, _ = io.WriteString(w, "data: "+`{"type":"response.created","response":{"id":"resp_test","model":"exact-model"}}`+"\n\n")
 		_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","response":{"id":"resp_test","model":"exact-model","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n")
 	}))
@@ -154,7 +171,7 @@ func TestPlanRoute(t *testing.T) {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			t.Parallel()
 			alias := "personal/gpt"
-			body := strings.Replace(planBody, "{", `{"metadata":{"user_id":"{\"session_id\":\"plan-session\"}"},`, 1)
+			body := strings.Replace(planBody, "{", `{"service_tier":"priority","metadata":{"user_id":"{\"session_id\":\"plan-session\"}"},`, 1)
 			if i >= 2 {
 				alias = "work/gpt"
 				body = strings.Replace(body, "module example", "work-agent", 1)

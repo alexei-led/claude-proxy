@@ -158,7 +158,20 @@ If that label is absent or empty, the catalog uses the ID.
 For `chatgpt_plan` and `codex_oauth`, optional `upstream_model` selects the OpenAI model sent to the provider. It defaults to the client-facing ID. Several explicit IDs may select the same GPT model on different accounts. The broker lists the configured IDs and echoes an alias in both streaming and JSON replies.
 Duplicate IDs are invalid, even if the upstreams differ.
 Native Messages routes forward the exact ID and reject `upstream_model`.
-Prices, capabilities, efforts and routing rules do not belong in this file.
+
+A `codex_oauth` model can set `service_tier` to `"priority"` to request the Fast tier. This is the only accepted value. Without it, the relay omits the tier. Other upstream modes reject this configuration field. Client-supplied tiers do not affect translated requests.
+
+```json
+{
+  "gpt-6.3-astra-fast": {
+    "upstream": "codex",
+    "upstream_model": "gpt-6.3-astra",
+    "service_tier": "priority"
+  }
+}
+```
+
+The upstream decides whether to serve the requested tier. This setting does not select reasoning effort. Prices, capabilities, efforts and routing rules do not belong in this file.
 
 ## Authentication
 
