@@ -275,7 +275,7 @@ A local smoke run used the built binary and a fake provider on loopback with dum
 ## Prompt caching for v0.7.0
 
 - Return marks: unit, route and fuzz tests cover the marked bytes, the breakpoint limit, TTL order, expiry, the lookback edge and the skip cases. The four-breakpoint request shape comes from a Claude Code 2.1.348 capture against a local fake API.
-- Return marks, live: on 2026-12-16, with the user's approval, a build of `bec424a` ran one Claude Code session on the personal login without the Router plugin. Usage comes from the Claude Code transcript, because the relay records no tokens on OAuth routes (see the backlog).
+- Return marks, live: on 2026-12-16, with the user's approval, a build of `bec424a` ran one Claude Code session on the personal login without the Router plugin. Usage comes from the Claude Code transcript, because v0.7.0 records no tokens on OAuth routes (fixed in v0.7.1).
   - Sonnet turn: read 25,536, wrote 26,949 (1-hour TTL).
   - Detour of 10 Haiku requests (nine Read steps, then a final reply): all `ok`, no mark.
   - Return to Sonnet 39 seconds later: `return_mark` was set, read 52,474 and wrote 1,929. The return read the whole earlier prompt, not only tools and system.
@@ -283,6 +283,11 @@ A local smoke run used the built binary and a fake provider on loopback with dum
 - Claude Code 2.1.348 sends its first system-role message as a marked array in the first turn and as a plain string later. The second turn of a session therefore rewrites the conversation once (about 27K tokens here). The relay forwards these bytes unchanged.
 - Codex misses: a 60-day transcript analysis found that continuation misses on `gpt-6.2-sol` (13.6% of main requests) stopped after the v0.6.5 conversation cache key: no misses in about 1,200 later main requests per GPT model. The opt-in `cache_diagnostics` record classifies any misses that remain.
 - Codex prewarm: on 2026-12-16, with the user's approval, one request through `~/.codex` to `gpt-6.1-terra` with `prompt_cache_options: {"prewarm": true}` returned HTTP 400 `invalid_parameter`: "prompt_cache_options is not supported on this model". The relay does not send the option. The planned second request was not sent.
+
+## OAuth usage for v0.7.1
+
+- Before the fix, a route test with a fake upstream that compresses on request reproduced the gap: on an `oauth_passthrough` route a client `Accept-Encoding: gzip` produced a gzip response and a record without tokens. `Accept-Encoding: identity` produced the tokens.
+- After the fix, `TestOAuthUsageWhenClientAcceptsCompression` asserts that the client gets the uncompressed stream and the record carries input, cache read and cache write tokens. `TestOutboundAuth` asserts that no route forwards the client's `Accept-Encoding`. No provider call was made.
 
 ## Codex credential reuse
 

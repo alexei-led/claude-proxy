@@ -28,7 +28,11 @@ func TestOutboundAuth(t *testing.T) {
 			in.Set("Authorization", "Bearer dummy-oauth")
 			in.Set("Anthropic-Beta", "oauth-beta")
 			in.Set("Content-Type", "application/json")
+			in.Set("Accept-Encoding", "gzip, br")
 			out := outboundHeaders(in, &upstream{mode: mode, key: testServerKey}, "Bearer dummy-oauth")
+			if out.Get("Accept-Encoding") != "" {
+				t.Fatal("client Accept-Encoding forwarded")
+			}
 			if out.Get(localKeyHeader) != "" || out.Get("Cookie") != "" || out.Get("Proxy-Authorization") != "" {
 				t.Fatal("local credentials leaked")
 			}

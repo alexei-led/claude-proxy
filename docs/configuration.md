@@ -279,7 +279,8 @@ On `bearer`, `x_api_key` and `none` routes it first removes every `pattern` sche
 because third-party providers reject regexes Anthropic accepts.
 A property named `pattern` and data keywords such as `enum` or `default` stay intact.
 In mixed profiles, the broker removes private ChatGPT reasoning blocks from native requests. Native messages requiring neither edit retain their original bytes.
-Native forwarding preserves SSE framing, compression and model IDs.
+Native forwarding preserves SSE framing and model IDs.
+The relay does not forward the client's `Accept-Encoding`, so providers send uncompressed responses and the relay can read their token usage. A response that a provider compresses anyway is forwarded unchanged, without usage.
 An upstream 3xx, 4xx or 5xx response remains an upstream response.
 A broken stream ends without a synthetic completion or replay.
 
