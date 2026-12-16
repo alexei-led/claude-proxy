@@ -45,6 +45,7 @@ type Server struct {
 	catalog           []byte
 	stats             *stats
 	cacheSalt         string
+	cacheDiag         *cacheDiagnostics // nil unless runtime.cache_diagnostics is set
 	marks             *returnMarks
 	// statsEvery is how often a traffic summary is logged; tests shorten it.
 	statsEvery time.Duration
@@ -57,6 +58,9 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 		proxies: make(map[*url.URL]*httputil.ReverseProxy), slots: make(chan struct{}, config.MaxInflight()),
 		catalog: catalog(config), stats: newStats(time.Now()), statsEvery: statsInterval, cacheSalt: rand.Text(),
 		marks: newReturnMarks(),
+	}
+	if config.cacheDiag {
+		server.cacheDiag = newCacheDiagnostics()
 	}
 	for _, entry := range config.models {
 		route := entry.upstream
@@ -164,6 +168,7 @@ func (s *Server) finishRequest(ctx context.Context, summary *responseSummary, me
 	}
 	s.stats.record(kind, summary, result, elapsed)
 	s.logRequest(ctx, summary, method, kind, result, elapsed)
+	s.logCacheDiagnostics(ctx, summary, result)
 	if recovered != nil {
 		panic(recovered)
 	}

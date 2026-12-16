@@ -24,6 +24,8 @@ func TestRuntimeConfiguration(t *testing.T) {
 		{"disabled idle", `"runtime":{"idle_timeout":"0"},`, true, 8, 0},
 		{"unknown field", `"runtime":{"idle":1},`, false, 0, 0},
 		{"nonboolean fixed endpoint", `"runtime":{"managed_fixed_endpoint":"true"},`, false, 0, 0},
+		{"cache diagnostics", `"runtime":{"cache_diagnostics":true},`, true, 8, 5 * time.Minute},
+		{"nonboolean cache diagnostics", `"runtime":{"cache_diagnostics":"true"},`, false, 0, 0},
 		{"negative idle", `"runtime":{"idle_timeout":"-1s"},`, false, 0, 0},
 		{"bad duration", `"runtime":{"idle_timeout":"later"},`, false, 0, 0},
 		{"zero concurrency", `"runtime":{"max_inflight":0},`, false, 0, 0},

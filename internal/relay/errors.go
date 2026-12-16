@@ -31,7 +31,8 @@ type responseSummary struct {
 	headerModel       string       // reported only by the final upstream x-valar-served-model header
 	writeFailed       bool         // writing to the client failed: the client left
 	usage             *usageTap    // only for forwarded Messages requests
-	returnMark        *pendingMark // main-chain Claude Messages requests with a session ID
+	cacheProbe        *cacheProbe  // only with cache diagnostics on a Codex route
+	returnMark        *pendingMark // main-chain Messages requests with a session ID
 }
 
 func (w *responseSummary) Unwrap() http.ResponseWriter { return w.ResponseWriter }

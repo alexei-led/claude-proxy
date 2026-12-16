@@ -21,7 +21,6 @@ import (
 const (
 	maxBreakpoints  = 4
 	lookbackBlocks  = 20
-	agentIDHeader   = "X-Claude-Code-Agent-Id"
 	markSessions    = 256
 	ttlShort        = 5 * time.Minute
 	ttlLong         = time.Hour
