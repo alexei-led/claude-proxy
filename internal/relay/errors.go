@@ -28,9 +28,10 @@ type responseSummary struct {
 	forwarded         bool          // the request was handed to the upstream proxy
 	ttfb              time.Duration // until upstream response headers reached the client
 	requestID         string
-	headerModel       string    // reported only by the final upstream x-valar-served-model header
-	writeFailed       bool      // writing to the client failed: the client left
-	usage             *usageTap // only for forwarded Messages requests
+	headerModel       string       // reported only by the final upstream x-valar-served-model header
+	writeFailed       bool         // writing to the client failed: the client left
+	usage             *usageTap    // only for forwarded Messages requests
+	returnMark        *pendingMark // main-chain Claude Messages requests with a session ID
 }
 
 func (w *responseSummary) Unwrap() http.ResponseWriter { return w.ResponseWriter }

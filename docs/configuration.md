@@ -189,6 +189,17 @@ It removes this header before the upstream request.
 | `chatgpt_plan`      | None                     | Access token obtained from the selected plan registration       |
 | `codex_oauth`       | None                     | Access token reused from an existing Codex CLI or Pi credential |
 
+### Return marks for Claude models
+
+Claude Code moves its message cache breakpoint to the newest block on every request. Anthropic looks back at most 20 positions from each breakpoint, so when the main conversation runs on another model for more than about six steps, a return to the first model no longer finds the entry it wrote before it left. The relay adds one breakpoint to bring that entry back in reach:
+
+- It applies to Messages requests for model IDs that start with `claude-` on native routes, when `metadata.user_id` names a Claude session and the request has no `X-Claude-Code-Agent-Id` header (main conversation only).
+- For each session and model, the relay remembers the block that carried the last message breakpoint of the last successful request.
+- When the session's previous successful main request used another model, the relay adds `cache_control` to the remembered block, with that block's earlier TTL.
+- It adds nothing if the entry's TTL has passed, the block content changed or moved, the block already has a breakpoint, the request already uses 4 breakpoints, a breakpoint sits inside tool result content, or the mark would put a longer TTL after a shorter one.
+
+All other request bytes stay unchanged. The state lives in memory for at most 256 sessions and is lost when the relay process stops. A compatible configuration reload keeps it. The request record has `return_mark` when a mark was added.
+
 For `codex_oauth`, recognized Claude session metadata produces a relay-scoped cache key. The key changes when a new relay process starts. A compatible `claude-proxy restart` reloads configuration in the same process and preserves the key for an unchanged session and credential. Without a recognized session ID, no cache key is sent. Cache hits depend on the upstream provider.
 
 `codex_oauth` requires `https://chatgpt.com/backend-api/codex/responses` and exactly one of `credential_file` or `codex_home`. `codex_home` names a directory containing `auth.json`; use it for separate homes such as `~/.codex` and `~/.codex-work`. `credential_file` names an `auth.json` directly; add `credential` to select a Pi provider key such as `openai-codex-work`. Add as many upstreams as you have credentials. The file must be owner-controlled, mode `0600` or `0400`, and not a symlink. When the access token is close to expiry, the proxy refreshes under the same file lock as Codex or Pi and writes the rotated tokens back. A read-only file is not renewed.
@@ -342,6 +353,7 @@ Each record has the profile, relay request ID, method, path kind (`messages`, `c
 | `error_type`                                                               | Provider error type from an error body or a streamed `error` event                                                  |
 | `stop_reason`                                                              | Why the generation ended, such as `end_turn` or `max_tokens`                                                        |
 | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | Usage the provider reported for a Messages response                                                                 |
+| `return_mark` | `true` when the relay added a [return mark](#return-marks-for-claude-models) to a Claude request |
 
 `upstream_broken` means the provider cut a response after it began, for example a stream that stopped mid-generation. Its status stays 200 because the headers were already sent; before this outcome existed, such a stream looked like a success. A stream with an `error` event is `upstream_error`, also with status 200.
 

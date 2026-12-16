@@ -129,6 +129,9 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 			attrs = append(attrs, slog.String(key, value))
 		}
 	}
+	if w.returnMark != nil && w.returnMark.added {
+		attrs = append(attrs, slog.Bool("return_mark", true))
+	}
 	if !detailed {
 		add("model", w.model)
 		add("upstream", w.upstream)

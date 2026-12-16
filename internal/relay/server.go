@@ -45,6 +45,7 @@ type Server struct {
 	catalog           []byte
 	stats             *stats
 	cacheSalt         string
+	marks             *returnMarks
 	// statsEvery is how often a traffic summary is logged; tests shorten it.
 	statsEvery time.Duration
 }
@@ -55,6 +56,7 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 		config: config, logger: logger, transport: newTransport(config.MaxInflight(), config.ResponseHeaderWait()),
 		proxies: make(map[*url.URL]*httputil.ReverseProxy), slots: make(chan struct{}, config.MaxInflight()),
 		catalog: catalog(config), stats: newStats(time.Now()), statsEvery: statsInterval, cacheSalt: rand.Text(),
+		marks: newReturnMarks(),
 	}
 	for _, entry := range config.models {
 		route := entry.upstream
@@ -152,6 +154,9 @@ func (s *Server) finishRequest(ctx context.Context, summary *responseSummary, me
 		result = outcomeInternalError
 	}
 	elapsed := time.Since(summary.start)
+	if summary.returnMark != nil && result == outcomeOK {
+		s.marks.commit(summary.returnMark)
+	}
 	s.stats.record(kind, summary, result, elapsed)
 	s.logRequest(ctx, summary, method, kind, result, elapsed)
 	if recovered != nil {
@@ -226,6 +231,9 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 	}
 	if s.hasPlan {
 		body = nativePlanHistory(body)
+	}
+	if kind == kindMessages {
+		body, w.returnMark = s.marks.mark(body, id, metadata, r.Header)
 	}
 	// A non-replayable body prevents Transport from retrying a generation even
 	// when the client supplies an idempotency header. Only the relay's own
