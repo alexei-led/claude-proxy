@@ -3,6 +3,7 @@ package relay
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -253,6 +254,44 @@ func TestStreamAccessRecordCarriesUsageAndTiming(t *testing.T) {
 	stats := relay.Stats()
 	if len(stats.Routes) != 1 || stats.Routes[0].OutputTokens != 56 || stats.Routes[0].Outcomes[outcomeOK] != 1 || stats.Routes[0].TTFBP50 == "" {
 		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+// Claude Code asks for compressed responses. On an OAuth route the provider
+// must still send plain bytes, or the relay cannot read usage from them.
+func TestOAuthUsageWhenClientAcceptsCompression(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			_, _ = io.WriteString(w, usageStream)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		compressed := gzip.NewWriter(w)
+		_, _ = io.WriteString(compressed, usageStream)
+		_ = compressed.Close()
+	}))
+	t.Cleanup(upstream.Close)
+	config := testConfig(t)
+	configureUpstream(t, config, upstream.URL, authOAuth, true)
+	logs := &bytes.Buffer{}
+	relay := NewServer(config, slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: NameLevel})))
+	t.Cleanup(relay.transport.CloseIdleConnections)
+	local := httptest.NewServer(relay)
+	t.Cleanup(local.Close)
+
+	request := networkRequest(t, local.URL, messagesPath, testBody)
+	request.Header.Set("Authorization", "Bearer dummy-oauth")
+	request.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	response, body := roundTrip(t, local.Client(), request)
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Encoding") != "" || string(body) != usageStream {
+		t.Fatalf("response = %d %q, body changed: %t", response.StatusCode, response.Header.Get("Content-Encoding"), string(body) != usageStream)
+	}
+	local.Close()
+	records := jsonRecords(t, logs, "request")
+	if len(records) != 1 || records[0]["input_tokens"] != 12.0 || records[0]["cache_read_tokens"] != 300.0 || records[0]["cache_write_tokens"] != 40.0 {
+		t.Fatalf("records = %v", records)
 	}
 }
 

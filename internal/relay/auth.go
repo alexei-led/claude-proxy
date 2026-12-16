@@ -38,6 +38,9 @@ func outboundHeaders(in http.Header, route *upstream, oauth string) http.Header 
 		out = in.Clone()
 		stripCredentials(out)
 		out.Del("X-Relay-Request-Id")
+		// The usage reader parses plain bytes only. Without this header the
+		// transport, which does not ask for compression, gets plain bytes.
+		out.Del("Accept-Encoding")
 		out.Set("Authorization", oauth)
 	} else {
 		out = make(http.Header)
