@@ -108,6 +108,8 @@ This is a configuration reload, not a binary upgrade, forced reset or crash reco
 
 `log_level` is optional: `trace`, `debug`, `info`, `warn` or `error`. Without it, a foreground terminal uses `debug`, which shows each successful generation, and a detached managed broker uses `info`, which shows problems, summaries and short successful Messages records. See [Logs](#logs) for what each level adds.
 
+`cache_diagnostics` is optional and defaults to `false`. When `true`, each completed request on a `codex_oauth` route adds one `codex_cache` record at `info`. See [Codex cache records](#codex-cache-records). It needs `log_level` `info` or lower.
+
 `response_header_timeout` defaults to `180s` and accepts 1 second to 10 minutes. It is how long one upstream try may take to start answering. Raise it for a provider that queues requests under load. It covers the wait after the request was sent; a dial or TLS handshake that stalls fails with 504 after its own 10 seconds.
 
 `idle_timeout` defaults to `5m`; `0` disables managed idle shutdown. The timer runs only with zero living client registrations and zero active forwarded requests. New registrations or forwarding reset it. Unknown process tracking keeps the broker alive. Manually started servers do not use this timer.
@@ -350,6 +352,25 @@ The terminal format shows these facts on one line. Model identity fields have ex
 Model reports are claims from the upstream, not independent backend attestation. A response body can echo the requested model. A header can disagree with that body. The proxy retains each available identity separately and does not infer served effort, change the route or retry because of a disagreement. An absent report means unknown, not proof that the requested model served the request.
 
 Successful generation records are short at `info` and detailed at `debug` or `trace`. Each request has at most one completion record, subject to the configured log level. The provider request ID is separate from the relay request ID. Model reports do not create additional records.
+
+### Codex cache records
+
+With `runtime.cache_diagnostics`, the relay compares each completed `codex_oauth` request with the previous request of the same chain and model. A chain is one Claude Code session and one agent: the main conversation, or one subagent identified by the `X-Claude-Code-Agent-Id` request header. The relay keeps up to 128 chains in memory for at most 6 hours. A restart or configuration reload clears them. The record contains hashes, counts and item kinds only. It never contains request text, tool names, session IDs or agent IDs.
+
+| Field | Meaning |
+| ----- | ------- |
+| `chain` | Opaque 8-hex label of the chain. It changes when a new relay process starts. |
+| `subagent` | `true` when the request carried an agent ID header |
+| `model`, `effort`, `service_tier` | Upstream model, `reasoning.effort` and service tier sent to Codex |
+| `cause` | First difference from the previous request: `new_chain`, `no_cache_key`, `service_tier_changed`, `tools_changed`, `text_format_changed`, `instructions_changed`, `reasoning_effort_changed`, `input_changed` or `none` |
+| `previous_effort` | Effort of the previous request, when `cause` is `reasoning_effort_changed` |
+| `cache` | `hit` when the provider read at least 80% of the previous prompt from cache, `miss` below 20%, `partial` between. `n/a` when the previous prompt had 2000 tokens or fewer, or this prompt is less than 90% of it. |
+| `items`, `common_items` | Input items sent, and how many lead items match the previous request byte for byte |
+| `first_changed` | Kind of the first differing input item, such as `message:user` or `function_call_output`; `-` if none |
+| `new_endings` | Input items after the common part that end a user message, a tool output group or the initial developer block. OpenAI documents a cache lookback of 20 such endings for GPT-5.6 and later. |
+| `input_tokens`, `cache_read_tokens`, `previous_prompt_tokens`, `gap` | Usage of this request, prompt size of the previous one and the time between them |
+
+The relay compares with the closest of the last two requests of the chain, so one auxiliary request between two steps does not hide the real predecessor. A `miss` with cause `none` means the request kept the previous prefix unchanged and the provider still did not read it from cache.
 
 ### Stats
 
