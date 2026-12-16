@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -17,28 +18,54 @@ import (
 const (
 	markOpus     = "claude-opus-5-5"
 	markSonnet   = "claude-sonnet-5-5"
+	markGPT      = "gpt-6.2-sol"
 	markMetadata = `{"user_id":"{\"session_id\":\"mark-session\"}"}`
 	markLong     = `{"type":"ephemeral","ttl":"1h"}`
+	markShort    = `{"type":"ephemeral"}`
 )
 
-// markBody builds a Claude Code style request with steps tool loops. Like
-// Claude Code, it marks the system prompt and the newest block.
-func markBody(model string, steps int, final string) []byte {
-	messages := make([]string, 1, 1+2*steps)
-	messages[0] = `{"role":"user","content":[{"type":"text","text":"task"}]}`
-	for i := range steps {
-		id := "toolu_" + strconv.Itoa(i)
-		messages = append(messages,
-			`{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s`+strconv.Itoa(i)+`"},{"type":"tool_use","id":"`+id+`","name":"Read","input":{}}]}`,
-			`{"role":"user","content":[{"type":"tool_result","tool_use_id":"`+id+`","content":"r`+strconv.Itoa(i)+`"}]}`)
+type blockAt = [2]int
+
+// claudeBody builds a request with steps tool loops and breakpoints on the
+// given message blocks. Like Claude Code 2.1.348, it also marks system[1] and
+// system[2] with the same control.
+func claudeBody(model string, steps int, control string, marks ...blockAt) []byte {
+	type message struct {
+		role   string
+		blocks []string
 	}
-	last := messages[len(messages)-1]
-	messages[len(messages)-1] = strings.TrimSuffix(last, "}]}") + `,"cache_control":` + final + `}]}`
+	messages := make([]message, 1, 1+2*steps)
+	messages[0] = message{"user", []string{`{"type":"text","text":"task"}`}}
+	for i := range steps {
+		id, n := "toolu_"+strconv.Itoa(i), strconv.Itoa(i)
+		messages = append(messages,
+			message{"assistant", []string{`{"type":"thinking","thinking":"t","signature":"s` + n + `"}`, `{"type":"tool_use","id":"` + id + `","name":"Read","input":{}}`}},
+			message{"user", []string{`{"type":"tool_result","tool_use_id":"` + id + `","content":"r` + n + `"}`}})
+	}
+	for _, at := range marks {
+		block := &messages[at[0]].blocks[at[1]]
+		*block = strings.TrimSuffix(*block, "}") + `,"cache_control":` + control + `}`
+	}
+	encoded := make([]string, len(messages))
+	for i, entry := range messages {
+		encoded[i] = `{"role":"` + entry.role + `","content":[` + strings.Join(entry.blocks, ",") + `]}`
+	}
 	return []byte(`{"model":"` + model + `","max_tokens":100,"metadata":` + markMetadata +
-		`,"system":[{"type":"text","text":"system","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[` + strings.Join(messages, ",") + `]}`)
+		`,"system":[{"type":"text","text":"billing"},{"type":"text","text":"s1","cache_control":` + control +
+		`},{"type":"text","text":"s2","cache_control":` + control + `}],"messages":[` + strings.Join(encoded, ",") + `]}`)
 }
 
-func markControls(t *testing.T, body []byte) map[[2]int]string {
+// markBody is a Claude Code request: four breakpoints once a tool loop ran,
+// on the previous step's tool call and the newest tool result.
+func markBody(model string, steps int, control string) []byte {
+	if steps == 0 {
+		return claudeBody(model, 0, control, blockAt{0, 0})
+	}
+	last := 2 * steps
+	return claudeBody(model, steps, control, blockAt{last - 1, 1}, blockAt{last, 0})
+}
+
+func markControls(t *testing.T, body []byte) map[blockAt]string {
 	t.Helper()
 	var request struct {
 		Messages []struct {
@@ -50,150 +77,256 @@ func markControls(t *testing.T, body []byte) map[[2]int]string {
 	if err := json.Unmarshal(body, &request); err != nil {
 		t.Fatalf("invalid body: %v\n%s", err, body)
 	}
-	controls := map[[2]int]string{}
+	controls := map[blockAt]string{}
 	for i, message := range request.Messages {
 		for j, block := range message.Content {
 			if block.CacheControl != nil {
-				controls[[2]int{i, j}] = string(block.CacheControl)
+				controls[blockAt{i, j}] = string(block.CacheControl)
 			}
 		}
 	}
 	return controls
 }
 
+// sendMark runs one request through the relay's return-mark steps.
+func sendMark(marks *returnMarks, body []byte, model string, header http.Header) ([]byte, *pendingMark) {
+	var routing struct {
+		Metadata json.RawMessage `json:"metadata"`
+	}
+	_ = json.Unmarshal(body, &routing)
+	if header == nil {
+		header = http.Header{}
+	}
+	pending := marks.track(model, routing.Metadata, header)
+	return marks.apply(body, pending), pending
+}
+
+// assertLatestModel checks the model a later return is measured from.
+func assertLatestModel(t *testing.T, server *Server, session, model string) {
+	t.Helper()
+	if state := server.marks.sessions[sha256.Sum256([]byte(session))]; state == nil || state.lastModel != model {
+		t.Fatalf("latest main-chain model is not %s", model)
+	}
+}
+
+func added(pending *pendingMark) bool { return pending != nil && pending.added }
+
+type markStep struct {
+	body  []byte
+	model string
+}
+
+func commitSteps(t *testing.T, marks *returnMarks, steps ...markStep) {
+	t.Helper()
+	for _, step := range steps {
+		_, pending := sendMark(marks, step.body, step.model, nil)
+		if pending == nil {
+			t.Fatal("main-chain request was not tracked")
+		}
+		marks.commit(pending)
+	}
+}
+
+// leaveAndReturn runs opus for 2 steps and sonnet for 10, then sends back.
+func leaveAndReturn(t *testing.T, back markStep, header http.Header) ([]byte, *pendingMark) {
+	t.Helper()
+	marks := newReturnMarks()
+	commitSteps(t, marks, markStep{markBody(markOpus, 2, markLong), markOpus}, markStep{markBody(markSonnet, 10, markLong), markSonnet})
+	return sendMark(marks, back.body, back.model, header)
+}
+
 func TestReturnMark(t *testing.T) {
 	marks := newReturnMarks()
 	clock := time.Unix(1_800_000_000, 0)
 	marks.now = func() time.Time { return clock }
-	main := http.Header{}
 	send := func(t *testing.T, body []byte, model string, commit bool) ([]byte, *pendingMark) {
 		t.Helper()
 		clock = clock.Add(10 * time.Second)
-		var routing struct {
-			Metadata json.RawMessage `json:"metadata"`
-		}
-		_ = json.Unmarshal(body, &routing)
-		out, pending := marks.mark(body, model, routing.Metadata, main)
-		if commit && pending != nil {
+		out, pending := sendMark(marks, body, model, nil)
+		if commit {
 			marks.commit(pending)
 		}
 		return out, pending
 	}
 
 	first := markBody(markOpus, 2, markLong)
-	if out, pending := send(t, first, markOpus, true); !bytes.Equal(out, first) || pending == nil || pending.added ||
+	if out, pending := send(t, first, markOpus, true); !bytes.Equal(out, first) || added(pending) ||
 		pending.point == nil || pending.point.message != 4 || pending.point.block != 0 || pending.point.ttl != ttlLong {
 		t.Fatalf("first request: pending=%+v", pending)
 	}
 	for steps := 3; steps <= 12; steps++ {
-		if out, pending := send(t, markBody(markSonnet, steps, markLong), markSonnet, true); pending.added || !bytes.Equal(out, markBody(markSonnet, steps, markLong)) {
+		body := markBody(markSonnet, steps, markLong)
+		if out, pending := send(t, body, markSonnet, true); added(pending) || !bytes.Equal(out, body) {
 			t.Fatal("a first request on a model must not be marked")
 		}
 	}
 
 	back := markBody(markOpus, 13, markLong)
 	t.Run("failed return keeps the state", func(t *testing.T) {
-		if _, pending := send(t, back, markOpus, false); !pending.added {
+		if _, pending := send(t, back, markOpus, false); !added(pending) {
 			t.Fatal("return was not marked")
 		}
 	})
 	out, pending := send(t, back, markOpus, true)
-	if !pending.added {
+	if !added(pending) {
 		t.Fatal("return to the earlier model was not marked")
 	}
-	controls := markControls(t, out)
-	if len(controls) != 2 || controls[[2]int{4, 0}] != markLong || controls[[2]int{26, 0}] != markLong {
-		t.Fatalf("breakpoints after the mark: %v", controls)
+	// The mark replaces the previous step's tool call breakpoint; nothing else changes.
+	if want := claudeBody(markOpus, 13, markLong, blockAt{4, 0}, blockAt{26, 0}); !bytes.Equal(out, want) {
+		t.Fatalf("marked body:\n%s\nwant:\n%s", out, want)
 	}
-	head, tail, _ := bytes.Cut(out, []byte(`"messages":`))
-	if !bytes.Equal(append(append(head, `"messages":`...), bytes.Replace(tail, []byte(`,"cache_control":`+markLong+`}`), []byte("}"), 1)...), back) {
-		t.Fatal("the mark changed other request bytes")
-	}
-	if out, pending := send(t, markBody(markOpus, 14, markLong), markOpus, true); pending.added || len(markControls(t, out)) != 1 {
+	next := markBody(markOpus, 14, markLong)
+	if out, pending := send(t, next, markOpus, true); added(pending) || !bytes.Equal(out, next) {
 		t.Fatal("a continuation on the same model must not be marked")
 	}
 }
 
-func TestReturnMarkShortTTL(t *testing.T) {
-	const short = `{"type":"ephemeral"}`
+func TestReturnMarkAfterGPT(t *testing.T) {
 	marks := newReturnMarks()
-	clock := time.Unix(1_800_000_000, 0)
-	marks.now = func() time.Time { return clock }
-	for _, step := range []struct {
-		model string
-		steps int
-	}{{markOpus, 2}, {markSonnet, 9}} {
-		_, pending := marks.mark(markBody(step.model, step.steps, short), step.model, json.RawMessage(markMetadata), http.Header{})
-		marks.commit(pending)
+	commitSteps(t, marks, markStep{markBody(markOpus, 2, markLong), markOpus})
+	for steps := 3; steps <= 10; steps++ {
+		commitSteps(t, marks, markStep{markBody(markGPT, steps, markLong), markGPT})
 	}
-	clock = clock.Add(4 * time.Minute)
-	out, pending := marks.mark(markBody(markOpus, 10, short), markOpus, json.RawMessage(markMetadata), http.Header{})
-	if !pending.added || markControls(t, out)[[2]int{4, 0}] != short {
-		t.Fatalf("5-minute entry was not marked with its own TTL: %v", markControls(t, out))
+	if _, pending := sendMark(marks, markBody(markOpus, 11, markLong), markOpus, nil); !added(pending) {
+		t.Fatal("a return from a GPT model was not marked")
 	}
-	clock = clock.Add(time.Minute)
-	if _, pending = marks.mark(markBody(markOpus, 10, short), markOpus, json.RawMessage(markMetadata), http.Header{}); pending.added {
-		t.Fatal("expired 5-minute entry was marked")
+}
+
+func TestReturnMarkFreeSlot(t *testing.T) {
+	// Without the tool call breakpoint the request has a free slot.
+	back := claudeBody(markOpus, 11, markLong, blockAt{22, 0})
+	out, pending := leaveAndReturn(t, markStep{back, markOpus}, nil)
+	if !added(pending) || !bytes.Equal(out, claudeBody(markOpus, 11, markLong, blockAt{4, 0}, blockAt{22, 0})) {
+		t.Fatalf("marked body: %s", out)
+	}
+}
+
+func TestReturnMarkTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second string
+		wait          time.Duration
+		want          bool
+	}{
+		{"5-minute entry inside its TTL", markShort, markShort, 4 * time.Minute, true},
+		{"5-minute entry expired", markShort, markShort, 5 * time.Minute, false},
+		{"1-hour entry, 5-minute request", markLong, markShort, 30 * time.Minute, true},
+		{"5-minute entry, 1-hour request, expired", markShort, markLong, 6 * time.Minute, false},
+		{"1-hour entry expired", markLong, markLong, time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			marks := newReturnMarks()
+			clock := time.Unix(1_800_000_000, 0)
+			marks.now = func() time.Time { return clock }
+			commitSteps(t, marks, markStep{markBody(markOpus, 2, tc.first), markOpus}, markStep{markBody(markSonnet, 9, tc.second), markSonnet})
+			clock = clock.Add(tc.wait)
+			out, pending := sendMark(marks, markBody(markOpus, 10, tc.second), markOpus, nil)
+			if added(pending) != tc.want {
+				t.Fatalf("added = %v", added(pending))
+			}
+			// The mark takes the request's TTL so the order rule holds.
+			if tc.want && markControls(t, out)[blockAt{4, 0}] != tc.second {
+				t.Fatalf("mark control: %v", markControls(t, out))
+			}
+		})
 	}
 }
 
 func TestReturnMarkSkips(t *testing.T) {
-	setup := func(t *testing.T) (*returnMarks, *time.Time) {
-		t.Helper()
-		marks := newReturnMarks()
-		clock := time.Unix(1_800_000_000, 0)
-		marks.now = func() time.Time { return clock }
-		_, pending := marks.mark(markBody(markOpus, 2, markLong), markOpus, json.RawMessage(markMetadata), http.Header{})
-		marks.commit(pending)
-		_, pending = marks.mark(markBody(markSonnet, 10, markLong), markSonnet, json.RawMessage(markMetadata), http.Header{})
-		marks.commit(pending)
-		return marks, &clock
-	}
+	back := markBody(markOpus, 11, markLong)
 	for _, tc := range []struct {
-		name     string
-		body     []byte
-		model    string
-		metadata string
-		header   http.Header
-		advance  time.Duration
+		name   string
+		back   markStep
+		header http.Header
 	}{
-		{"subagent", markBody(markOpus, 11, markLong), markOpus, markMetadata, http.Header{agentIDHeader: {"a1"}}, 0},
-		{"no session", markBody(markOpus, 11, markLong), markOpus, `{"user_id":"opaque"}`, nil, 0},
-		{"other session", markBody(markOpus, 11, markLong), markOpus, strings.Replace(markMetadata, "mark-session", "other", 1), nil, 0},
-		{"not a Claude model", markBody("deepseek-flash", 11, markLong), "deepseek-flash", markMetadata, nil, 0},
-		{"entry expired", markBody(markOpus, 11, markLong), markOpus, markMetadata, nil, ttlLong},
-		{"history changed", bytes.Replace(markBody(markOpus, 11, markLong), []byte(`"r1"`), []byte(`"edited"`), 1), markOpus, markMetadata, nil, 0},
-		{"history rewound", markBody(markOpus, 1, markLong), markOpus, markMetadata, nil, 0},
-		{"an earlier shorter TTL", bytes.Replace(markBody(markOpus, 11, markLong), []byte(`"system","cache_control":`+markLong), []byte(`"system","cache_control":{"type":"ephemeral"}`), 1), markOpus, markMetadata, nil, 0},
-		{"no free breakpoint", bytes.Replace(markBody(markOpus, 11, markLong), []byte(`"r5"`), []byte(`"r5","cache_control":{"type":"ephemeral","ttl":"1h"}},{"type":"text","text":"a","cache_control":{"type":"ephemeral","ttl":"1h"}`), 1), markOpus, markMetadata, nil, 0},
-		{"breakpoint inside tool result content", bytes.Replace(markBody(markOpus, 11, markLong), []byte(`"content":"r5"`), []byte(`"content":[{"type":"text","text":"r5","cache_control":{"type":"ephemeral"}}]`), 1), markOpus, markMetadata, nil, 0},
+		{"subagent", markStep{back, markOpus}, http.Header{agentIDHeader: {"a1"}}},
+		{"no session", markStep{bytes.Replace(back, []byte(markMetadata), []byte(`{"user_id":"opaque"}`), 1), markOpus}, nil},
+		{"other session", markStep{bytes.Replace(back, []byte("mark-session"), []byte("other"), 1), markOpus}, nil},
+		{"not a Claude model", markStep{back, "deepseek-flash"}, nil},
+		{"earlier history changed", markStep{bytes.Replace(back, []byte(`"r0"`), []byte(`"edited"`), 1), markOpus}, nil},
+		{"system changed", markStep{bytes.Replace(back, []byte(`"s2"`), []byte(`"s3"`), 1), markOpus}, nil},
+		{"history rewound", markStep{markBody(markOpus, 1, markLong), markOpus}, nil},
+		{"still within the lookback", markStep{markBody(markOpus, 8, markLong), markOpus}, nil},
+		{"no spare breakpoint", markStep{bytes.Replace(claudeBody(markOpus, 11, markLong, blockAt{22, 0}), []byte(`"billing"}`), []byte(`"billing","cache_control":`+markLong+`}`), 1), markOpus}, nil},
+		{"an earlier shorter TTL", markStep{bytes.Replace(back, []byte(`"s1","cache_control":`+markLong), []byte(`"s1","cache_control":`+markShort), 1), markOpus}, nil},
+		{"breakpoint inside tool result content", markStep{bytes.Replace(back, []byte(`"content":"r5"`), []byte(`"content":[{"type":"text","text":"r5","cache_control":{"type":"ephemeral"}}]`), 1), markOpus}, nil},
+		{"unknown TTL", markStep{bytes.Replace(back, []byte(`"s1","cache_control":`+markLong), []byte(`"s1","cache_control":{"type":"ephemeral","ttl":"2h"}`), 1), markOpus}, nil},
+		{"automatic caching", markStep{bytes.Replace(claudeBody(markOpus, 11, markLong, blockAt{22, 0}), []byte(`"max_tokens":100`), []byte(`"max_tokens":100,"cache_control":`+markLong), 1), markOpus}, nil},
+		{"string system", markStep{bytes.Replace(claudeBody(markOpus, 11, markLong, blockAt{22, 0}), []byte(`[{"type":"text","text":"billing"},{"type":"text","text":"s1","cache_control":`+markLong+`},{"type":"text","text":"s2","cache_control":`+markLong+`}]`), []byte(`"plain"`), 1), markOpus}, nil},
+		{"not JSON", markStep{[]byte(`{"model":`), markOpus}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			marks, clock := setup(t)
-			*clock = clock.Add(tc.advance)
-			if tc.header == nil {
-				tc.header = http.Header{}
-			}
-			out, pending := marks.mark(tc.body, tc.model, json.RawMessage(tc.metadata), tc.header)
-			if (pending != nil && pending.added) || !bytes.Equal(out, tc.body) {
+			out, pending := leaveAndReturn(t, tc.back, tc.header)
+			if added(pending) || !bytes.Equal(out, tc.back.body) {
 				t.Fatal("request was marked")
 			}
 		})
 	}
 }
 
-func TestReturnMarkSessionsAreBounded(t *testing.T) {
-	marks := newReturnMarks()
-	for i := range markSessions + 5 {
-		marks.commit(&pendingMark{session: "s" + strconv.Itoa(i), model: markOpus})
-	}
-	if len(marks.sessions) != markSessions {
-		t.Fatalf("sessions = %d", len(marks.sessions))
+func TestReturnMarkFreeSlotWithAutomaticCaching(t *testing.T) {
+	// Automatic caching is the fourth slot: the mark replaces the message
+	// breakpoint before it, and stays before the 1-hour automatic one.
+	back := bytes.Replace(markBody(markOpus, 11, markLong), []byte(`"max_tokens":100`), []byte(`"max_tokens":100,"cache_control":`+markLong), 1)
+	back = bytes.Replace(back, []byte(`"s2","cache_control":`+markLong), []byte(`"s2"`), 1)
+	out, pending := leaveAndReturn(t, markStep{back, markOpus}, nil)
+	if !added(pending) || len(markControls(t, out)) != 2 || markControls(t, out)[blockAt{4, 0}] != markLong {
+		t.Fatalf("marked body: %v", markControls(t, out))
 	}
 }
 
-// TestReturnMarkRoute sends a model switch and a return through a native
-// OAuth route and checks the upstream body and the request record.
+func TestReturnMarkLookbackEdge(t *testing.T) {
+	// The opus point is block 6 and each step adds three blocks: after 8 steps
+	// the newest breakpoint is 18 blocks later, after 9 steps 21.
+	for _, tc := range []struct {
+		steps int
+		want  bool
+	}{{8, false}, {9, true}} {
+		marks := newReturnMarks()
+		commitSteps(t, marks, markStep{markBody(markOpus, 2, markLong), markOpus}, markStep{markBody(markSonnet, tc.steps-1, markLong), markSonnet})
+		if _, pending := sendMark(marks, markBody(markOpus, tc.steps, markLong), markOpus, nil); added(pending) != tc.want {
+			t.Fatalf("return after %d steps: added=%v", tc.steps, added(pending))
+		}
+	}
+}
+
+func TestReturnMarkSessionsAreBounded(t *testing.T) {
+	marks := newReturnMarks()
+	clock := time.Unix(1_800_000_000, 0)
+	marks.now = func() time.Time { return clock }
+	key := func(i int) sessionKey { return sha256.Sum256([]byte("s" + strconv.Itoa(i))) }
+	for i := range markSessions + 5 {
+		clock = clock.Add(time.Second)
+		marks.commit(&pendingMark{session: key(i), model: markOpus})
+	}
+	if len(marks.sessions) != markSessions || marks.sessions[key(0)] != nil || marks.sessions[key(5)] == nil {
+		t.Fatalf("sessions = %d; the least recently used must go first", len(marks.sessions))
+	}
+}
+
+func TestTTLOrder(t *testing.T) {
+	system := breakpoint{message: -1, block: -1, ttl: ttlLong}
+	for _, tc := range []struct {
+		name   string
+		points []breakpoint
+		add    breakpoint
+		want   bool
+	}{
+		{"all long", []breakpoint{system, {message: 9, ttl: ttlLong}}, breakpoint{message: 4, ttl: ttlLong}, true},
+		{"short after long", []breakpoint{system, {message: 9, ttl: ttlShort}}, breakpoint{message: 4, ttl: ttlLong}, true},
+		{"long after a short mark", []breakpoint{system, {message: 9, ttl: ttlLong}}, breakpoint{message: 4, ttl: ttlShort}, false},
+		{"short before a long mark", []breakpoint{{message: -1, block: -1, ttl: ttlShort}}, breakpoint{message: 4, ttl: ttlLong}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ttlOrderHolds(tc.points, tc.add); got != tc.want {
+				t.Fatalf("ttlOrderHolds = %v", got)
+			}
+		})
+	}
+}
+
+// TestReturnMarkRoute sends model switches and returns through the relay and
+// checks the upstream bodies and the request records.
 func TestReturnMarkRoute(t *testing.T) {
 	bodies := make(chan []byte, 8)
 	status := http.StatusOK
@@ -202,6 +335,10 @@ func TestReturnMarkRoute(t *testing.T) {
 		bodies <- body
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
+		if status != http.StatusOK {
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"rejected"}}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"type":"message","model":"m","usage":{"input_tokens":1,"output_tokens":1}}`)
 	}))
 	t.Cleanup(fake.Close)
@@ -210,10 +347,11 @@ func TestReturnMarkRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := testConfig(t)
-	route := &upstream{messages: target, mode: authOAuth}
+	native := &upstream{messages: target, mode: authOAuth}
 	for _, id := range []string{markOpus, markSonnet} {
-		config.models[id] = model{upstream: route, label: "anthropic"}
+		config.models[id] = model{upstream: native, label: "anthropic"}
 	}
+	config.models["deepseek-flash"] = model{upstream: &upstream{messages: target, mode: authBearer, key: testServerKey}, label: "deepseek"}
 	var logs bytes.Buffer
 	server := NewServer(config, slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(server.transport.CloseIdleConnections)
@@ -235,35 +373,45 @@ func TestReturnMarkRoute(t *testing.T) {
 		t.Fatal("a failed request on another model must not count as a switch")
 	}
 	status = http.StatusOK
-	send(t, markBody(markSonnet, 11, markLong))
+	send(t, markBody("deepseek-flash", 11, markLong))
 	sent := send(t, markBody(markOpus, 12, markLong))
 	// The failed opus request did not move opus's point.
-	if markControls(t, sent)[[2]int{4, 0}] != markLong {
+	if !bytes.Equal(sent, claudeBody(markOpus, 12, markLong, blockAt{4, 0}, blockAt{24, 0})) {
 		t.Fatalf("return was not marked at the last opus breakpoint: %v", markControls(t, sent))
 	}
 	if strings.Count(logs.String(), `"return_mark":true`) != 1 {
 		t.Fatalf("want one return_mark record: %s", logs.String())
 	}
+
+	t.Run("a rejected mark is not repeated", func(t *testing.T) {
+		send(t, markBody(markSonnet, 20, markLong))
+		status = http.StatusBadRequest
+		if sent := send(t, markBody(markOpus, 21, markLong)); len(markControls(t, sent)) != 2 || markControls(t, sent)[blockAt{24, 0}] != markLong {
+			t.Fatalf("return was not marked: %v", markControls(t, sent))
+		}
+		if sent := send(t, markBody(markOpus, 21, markLong)); !bytes.Equal(sent, markBody(markOpus, 21, markLong)) {
+			t.Fatal("the retry after a rejected mark was marked again")
+		}
+	})
 }
 
-func TestTTLOrder(t *testing.T) {
-	system := breakpoint{message: -1, block: -1, ttl: ttlLong}
-	for _, tc := range []struct {
-		name   string
-		points []breakpoint
-		target markPoint
-		want   bool
-	}{
-		{"all long", []breakpoint{system, {message: 9, ttl: ttlLong}}, markPoint{message: 4, ttl: ttlLong}, true},
-		{"short after long", []breakpoint{system, {message: 9, ttl: ttlShort}}, markPoint{message: 4, ttl: ttlLong}, true},
-		{"long after a short mark", []breakpoint{system, {message: 9, ttl: ttlLong}}, markPoint{message: 4, ttl: ttlShort}, false},
-		{"short before a long mark", []breakpoint{{message: -1, block: -1, ttl: ttlShort}}, markPoint{message: 4, ttl: ttlLong}, false},
-		{"automatic slot after the mark", []breakpoint{system, {message: 12, ttl: ttlShort}}, markPoint{message: 4, ttl: ttlShort}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := ttlOrderHolds(tc.points, tc.target); got != tc.want {
-				t.Fatalf("ttlOrderHolds = %v", got)
-			}
-		})
-	}
+// FuzzReturnMark checks that a marked request stays valid JSON within the
+// breakpoint limit, whatever the client sent.
+func FuzzReturnMark(f *testing.F) {
+	f.Add(markBody(markOpus, 11, markLong))
+	f.Add(claudeBody(markOpus, 11, markShort, blockAt{22, 0}))
+	f.Add(bytes.Replace(markBody(markOpus, 11, markLong), []byte(`"max_tokens":100`), []byte(`"max_tokens":100,"cache_control":`+markLong), 1))
+	f.Add([]byte(`{"messages":[{"role":"user","content":"text"}]}`))
+	f.Fuzz(func(t *testing.T, body []byte) {
+		marks := newReturnMarks()
+		commitSteps(t, marks, markStep{markBody(markOpus, 2, markLong), markOpus}, markStep{markBody(markSonnet, 10, markLong), markSonnet})
+		pending := marks.track(markOpus, json.RawMessage(markMetadata), http.Header{})
+		out := marks.apply(body, pending)
+		if bytes.Equal(out, body) {
+			return
+		}
+		if !json.Valid(out) || bytes.Count(out, []byte(`"cache_control"`)) > maxBreakpoints {
+			t.Fatalf("invalid marked request:\n%s", out)
+		}
+	})
 }

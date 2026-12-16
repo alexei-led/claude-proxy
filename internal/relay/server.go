@@ -154,8 +154,13 @@ func (s *Server) finishRequest(ctx context.Context, summary *responseSummary, me
 		result = outcomeInternalError
 	}
 	elapsed := time.Since(summary.start)
-	if summary.returnMark != nil && result == outcomeOK {
-		s.marks.commit(summary.returnMark)
+	if pending := summary.returnMark; pending != nil {
+		switch {
+		case result == outcomeOK:
+			s.marks.commit(pending)
+		case pending.added && summary.status == http.StatusBadRequest:
+			s.marks.forget(pending)
+		}
 	}
 	s.stats.record(kind, summary, result, elapsed)
 	s.logRequest(ctx, summary, method, kind, result, elapsed)
@@ -208,6 +213,9 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		localError(w, http.StatusNotFound)
 		return
 	}
+	if kind == kindMessages {
+		w.returnMark = s.marks.track(id, metadata, r.Header)
+	}
 	if entry.upstream.mode == planMode || entry.upstream.mode == codexMode {
 		w.forwardedModel = modelLabel(entry.upstreamModel)
 		s.servePlan(w, r, id, entry, body, metadata)
@@ -232,9 +240,7 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 	if s.hasPlan {
 		body = nativePlanHistory(body)
 	}
-	if kind == kindMessages {
-		body, w.returnMark = s.marks.mark(body, id, metadata, r.Header)
-	}
+	body = s.marks.apply(body, w.returnMark)
 	// A non-replayable body prevents Transport from retrying a generation even
 	// when the client supplies an idempotency header. Only the relay's own
 	// retrier, which re-sends after a 503/529 or failed dial, gets the bytes.

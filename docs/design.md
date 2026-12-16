@@ -89,8 +89,9 @@ The proxy reads enough JSON to select an upstream, then forwards the original by
 On server-key and `none` routes it removes `pattern` keywords from tool input schemas.
 Third-party providers validate those regexes in other dialects and reject the whole request;
 DeepSeek fails on Claude Code's `^[^\0]*$`. Native-only OAuth traffic stays byte-exact,
-except one added `cache_control` when the main conversation returns to a Claude model
-(see [return marks](configuration.md#return-marks-for-claude-models)).
+except one moved `cache_control` when the main conversation returns to a Claude model
+(see [return marks](configuration.md#return-marks-for-claude-models)). To place it, the proxy
+parses the message blocks of main-conversation Claude requests.
 
 The plan adapter tags its own reasoning signatures on responses. In mixed profiles it unwraps these on later GPT requests and omits only the tagged reasoning blocks on native requests. Tool calls, results and native signatures are preserved.
 New client fields remain opaque unless they affect safe request framing.
