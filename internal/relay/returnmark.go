@@ -38,7 +38,7 @@ type markPoint struct {
 
 type markSession struct {
 	lastModel string
-	points    map[string]markPoint
+	points    map[string][]markPoint // per model: message breakpoints of its last request
 	used      time.Time
 }
 
@@ -59,7 +59,7 @@ func newReturnMarks() *returnMarks {
 type pendingMark struct {
 	session sessionKey
 	model   string
-	point   *markPoint
+	points  []markPoint // nil keeps the model's earlier points
 	added   bool
 }
 
@@ -105,21 +105,27 @@ func (m *returnMarks) apply(body []byte, pending *pendingMark) []byte {
 		return body
 	}
 	last := -1
+	var own []breakpoint
 	for i, point := range prompt.points {
 		if point.message >= 0 && point.message < len(prompt.roles) {
 			last = i
+			own = append(own, point)
 		}
 	}
 	if last < 0 {
 		return body
 	}
 	latest := prompt.points[last]
-	// An entry's lifetime counts from the start of the request that wrote it.
-	pending.point = &markPoint{message: latest.message, block: latest.block, prefix: prompt.digest(latest.message, latest.block), ttl: latest.ttl, at: m.now()}
+	now := m.now()
+	digests := prompt.digests(own)
+	pending.points = make([]markPoint, len(own))
+	for i, point := range own {
+		// An entry's lifetime counts from the start of the request that wrote it.
+		pending.points[i] = markPoint{message: point.message, block: point.block, prefix: digests[i], ttl: point.ttl, at: now}
+	}
 
-	target, found := m.returning(pending.session, pending.model)
-	if !found || target.message >= len(prompt.roles) || target.block >= len(prompt.contents[target.message]) ||
-		prompt.marked(target.message, target.block) || prompt.reached(target) || prompt.digest(target.message, target.block) != target.prefix {
+	target, found := prompt.target(m.returning(pending.session, pending.model))
+	if !found {
 		return body
 	}
 	// Claude Code gives every breakpoint of a request the same TTL; the mark
@@ -150,6 +156,31 @@ func (m *returnMarks) apply(body []byte, pending *pendingMark) []byte {
 	}
 	pending.added = true
 	return edited
+}
+
+// target picks the newest remembered point the prompt still repeats, so a
+// block that only one request carried, such as an injected reminder, does not
+// hide the one before it. found is false when no mark is needed or possible.
+func (p markPrompt) target(points []markPoint) (markPoint, bool) {
+	valid := slices.DeleteFunc(slices.Clone(points), func(point markPoint) bool {
+		return point.message >= len(p.roles) || point.block >= len(p.contents[point.message])
+	})
+	blocks := make([]breakpoint, len(valid))
+	for i, point := range valid {
+		blocks[i] = breakpoint{message: point.message, block: point.block}
+	}
+	digests := p.digests(blocks)
+	for i := len(valid) - 1; i >= 0; i-- {
+		if digests[i] != valid[i].prefix {
+			continue
+		}
+		// A breakpoint on the block or within the lookback already reads the entry.
+		if p.marked(valid[i].message, valid[i].block) || p.reached(valid[i]) {
+			return markPoint{}, false
+		}
+		return valid[i], true
+	}
+	return markPoint{}, false
 }
 
 // spareBreakpoint picks the breakpoint a full request gives up: the message
@@ -308,9 +339,14 @@ func (p markPrompt) marked(message, block int) bool {
 	return false
 }
 
-// digest hashes the prompt up to and including one block, without
-// breakpoints, so a later request matches when it repeats that prefix.
-func (p markPrompt) digest(message, block int) [32]byte {
+// digests hashes the prompt up to and including each given message block,
+// without breakpoints, so a later request matches when it repeats that
+// prefix. The blocks must be in prompt order; one pass covers them all.
+func (p markPrompt) digests(blocks []breakpoint) [][32]byte {
+	out := make([][32]byte, len(blocks))
+	if len(blocks) == 0 {
+		return out
+	}
 	sum := sha256.New()
 	write := func(part []byte) {
 		_ = binary.Write(sum, binary.BigEndian, uint64(len(part)))
@@ -319,19 +355,21 @@ func (p markPrompt) digest(message, block int) [32]byte {
 	for _, part := range p.head {
 		write(part)
 	}
-	for i := 0; i <= message && i < len(p.roles); i++ {
+	next := 0
+	for i := range p.roles {
 		write([]byte(p.roles[i]))
 		write(p.texts[i])
-		blocks := p.contents[i]
-		if i == message {
-			blocks = blocks[:min(block+1, len(blocks))]
-		}
-		for _, part := range blocks {
+		for j, part := range p.contents[i] {
 			write(part)
+			for next < len(blocks) && blocks[next].message == i && blocks[next].block == j {
+				sum.Sum(out[next][:0])
+				next++
+			}
+			if next == len(blocks) {
+				return out
+			}
 		}
 	}
-	var out [32]byte
-	sum.Sum(out[:0])
 	return out
 }
 
@@ -411,20 +449,23 @@ func (m *returnMarks) forget(pending *pendingMark) {
 	}
 }
 
-// returning reports the remembered point of model when the session's previous
-// main-chain request used another model and the entry can still be alive.
-func (m *returnMarks) returning(session sessionKey, model string) (markPoint, bool) {
+// returning lists the remembered points of model whose entries can still be
+// alive, when the session's previous main-chain request used another model.
+func (m *returnMarks) returning(session sessionKey, model string) []markPoint {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state := m.sessions[session]
 	if state == nil || state.lastModel == model {
-		return markPoint{}, false
+		return nil
 	}
-	point, ok := state.points[model]
-	if !ok || m.now().Sub(point.at) >= point.ttl {
-		return markPoint{}, false
+	now := m.now()
+	var alive []markPoint
+	for _, point := range state.points[model] {
+		if now.Sub(point.at) < point.ttl {
+			alive = append(alive, point)
+		}
 	}
-	return point, true
+	return alive
 }
 
 // commit records a successful request: it is now the session's latest model,
@@ -438,12 +479,12 @@ func (m *returnMarks) commit(pending *pendingMark) {
 		if len(m.sessions) >= markSessions {
 			m.evict(now)
 		}
-		state = &markSession{points: make(map[string]markPoint)}
+		state = &markSession{points: make(map[string][]markPoint)}
 		m.sessions[pending.session] = state
 	}
 	state.lastModel, state.used = pending.model, now
-	if pending.point != nil {
-		state.points[pending.model] = *pending.point
+	if pending.points != nil {
+		state.points[pending.model] = pending.points
 	}
 }
 

@@ -150,8 +150,8 @@ func TestReturnMark(t *testing.T) {
 	}
 
 	first := markBody(markOpus, 2, markLong)
-	if out, pending := send(t, first, markOpus, true); !bytes.Equal(out, first) || added(pending) ||
-		pending.point == nil || pending.point.message != 4 || pending.point.block != 0 || pending.point.ttl != ttlLong {
+	if out, pending := send(t, first, markOpus, true); !bytes.Equal(out, first) || added(pending) || len(pending.points) != 2 ||
+		pending.points[1].message != 4 || pending.points[1].block != 0 || pending.points[1].ttl != ttlLong {
 		t.Fatalf("first request: pending=%+v", pending)
 	}
 	for steps := 3; steps <= 12; steps++ {
@@ -189,6 +189,19 @@ func TestReturnMarkAfterGPT(t *testing.T) {
 	}
 	if _, pending := sendMark(marks, markBody(markOpus, 11, markLong), markOpus, nil); !added(pending) {
 		t.Fatal("a return from a GPT model was not marked")
+	}
+}
+
+func TestReturnMarkSkipsAnInjectedTail(t *testing.T) {
+	// Opus's last request ended in a marked system message that later
+	// requests do not repeat; the block before it still matches.
+	first := claudeBody(markOpus, 2, markLong, blockAt{4, 0})
+	first = append(first[:len(first)-2:len(first)-2], `,{"role":"system","content":[{"type":"text","text":"reminder","cache_control":`+markLong+`}]}]}`...)
+	marks := newReturnMarks()
+	commitSteps(t, marks, markStep{first, markOpus}, markStep{markBody(markSonnet, 10, markLong), markSonnet})
+	out, pending := sendMark(marks, markBody(markOpus, 11, markLong), markOpus, nil)
+	if !added(pending) || markControls(t, out)[blockAt{4, 0}] != markLong {
+		t.Fatalf("return was not marked at the earlier block: %v", markControls(t, out))
 	}
 }
 
