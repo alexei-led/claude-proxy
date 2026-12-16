@@ -238,6 +238,7 @@ func TestCodexRoute(t *testing.T) {
 		_ = send(t, fast, "gpt-fast", `"priority"`)
 	})
 	first := keyFor(t, body)
+	assertLatestModel(t, server, "synthetic-session", "gpt")
 	followUp := strings.TrimSuffix(body, `]}`) + `,{"role":"user","content":"follow-up"}]}`
 	followUp = strings.Replace(followUp, `\"session_id\"`, `\"agent_id\":\"different-agent\",\"session_id\"`, 1)
 	if second := keyFor(t, followUp); first == "" || second != first || strings.Contains(first, "synthetic-session") {

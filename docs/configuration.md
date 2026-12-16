@@ -243,6 +243,21 @@ Empty values, embedded controls and a trailing bare CR are invalid.
 The proxy reads only files referenced by the selected configuration.
 It does not read Claude credential stores, Keychain or another process's environment.
 
+## Prompt caching
+
+### Return marks for Claude models
+
+Claude Code 2.1.348 marks two system prompt blocks, the previous step's tail and the newest block, all with one TTL: four breakpoints, the API limit. Anthropic looks back at most 20 positions from each breakpoint. When the main conversation runs on another model for more than about six steps, a return to the first model no longer finds the entry that model wrote before it left. The relay moves one breakpoint to bring that entry back in reach:
+
+- It tracks main-conversation Messages requests: `metadata.user_id` names a Claude session and the request has no `X-Claude-Code-Agent-Id` header. Every model and route counts, `codex_oauth` and `chatgpt_plan` included.
+- For each session and Claude model (an ID that starts with `claude-`), it remembers the blocks that carried message breakpoints in the last successful request, each with a hash of the prompt up to that block.
+- When the session's previous successful main request used another model, it adds `cache_control` to the newest remembered block that the prompt still repeats, with the TTL of the request's other breakpoints. If the request already has 4 breakpoints, the mark replaces the message breakpoint just before the newest one.
+- It adds nothing if a later breakpoint is fewer than 20 blocks after the remembered block, because the API's lookback already finds the entry.
+- It adds nothing if the entry's TTL has passed, the tools, system prompt or messages up to the block changed, the block already has a breakpoint, no breakpoint can be replaced, the request has a breakpoint the relay does not count (such as one inside tool result content), or the mark would put a longer TTL after a shorter one.
+- If the provider answers a marked request with status 400, the relay forgets that model's block for the session, so the next attempt goes unchanged.
+
+The relay re-encodes only the JSON around the changed blocks, without whitespace between members. Claude Code sends compact JSON, so the other bytes stay the same. The state lives in memory for at most 256 sessions, keyed by a hash of the session ID, and is lost when the relay process stops. A compatible configuration reload keeps it. The request record has `return_mark` when a mark was added.
+
 ## HTTP endpoints
 
 | Request                          | Result                                               |
@@ -344,6 +359,7 @@ Each record has the profile, relay request ID, method, path kind (`messages`, `c
 | `error_type`                                                               | Provider error type from an error body or a streamed `error` event                                                  |
 | `stop_reason`                                                              | Why the generation ended, such as `end_turn` or `max_tokens`                                                        |
 | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | Usage the provider reported for a Messages response                                                                 |
+| `return_mark`                                                              | `true` when the relay added a [return mark](#return-marks-for-claude-models) to a Claude request                    |
 
 `upstream_broken` means the provider cut a response after it began, for example a stream that stopped mid-generation. Its status stays 200 because the headers were already sent; before this outcome existed, such a stream looked like a success. A stream with an `error` event is `upstream_error`, also with status 200.
 

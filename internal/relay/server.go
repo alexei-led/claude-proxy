@@ -46,6 +46,7 @@ type Server struct {
 	stats             *stats
 	cacheSalt         string
 	cacheDiag         *cacheDiagnostics // nil unless runtime.cache_diagnostics is set
+	marks             *returnMarks
 	// statsEvery is how often a traffic summary is logged; tests shorten it.
 	statsEvery time.Duration
 }
@@ -56,6 +57,7 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 		config: config, logger: logger, transport: newTransport(config.MaxInflight(), config.ResponseHeaderWait()),
 		proxies: make(map[*url.URL]*httputil.ReverseProxy), slots: make(chan struct{}, config.MaxInflight()),
 		catalog: catalog(config), stats: newStats(time.Now()), statsEvery: statsInterval, cacheSalt: rand.Text(),
+		marks: newReturnMarks(),
 	}
 	if config.cacheDiag {
 		server.cacheDiag = newCacheDiagnostics()
@@ -156,6 +158,14 @@ func (s *Server) finishRequest(ctx context.Context, summary *responseSummary, me
 		result = outcomeInternalError
 	}
 	elapsed := time.Since(summary.start)
+	if pending := summary.returnMark; pending != nil {
+		switch {
+		case result == outcomeOK:
+			s.marks.commit(pending)
+		case pending.added && summary.status == http.StatusBadRequest:
+			s.marks.forget(pending)
+		}
+	}
 	s.stats.record(kind, summary, result, elapsed)
 	s.logRequest(ctx, summary, method, kind, result, elapsed)
 	s.logCacheDiagnostics(ctx, summary, result)
@@ -208,6 +218,9 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		localError(w, http.StatusNotFound)
 		return
 	}
+	if kind == kindMessages {
+		w.returnMark = s.marks.track(id, metadata, r.Header)
+	}
 	if entry.upstream.mode == planMode || entry.upstream.mode == codexMode {
 		w.forwardedModel = modelLabel(entry.upstreamModel)
 		s.servePlan(w, r, id, entry, body, metadata)
@@ -232,6 +245,7 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 	if s.hasPlan {
 		body = nativePlanHistory(body)
 	}
+	body = s.marks.apply(body, w.returnMark)
 	// A non-replayable body prevents Transport from retrying a generation even
 	// when the client supplies an idempotency header. Only the relay's own
 	// retrier, which re-sends after a 503/529 or failed dial, gets the bytes.
