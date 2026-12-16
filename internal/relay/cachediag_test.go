@@ -78,6 +78,16 @@ func TestCacheDiagnosticsCauses(t *testing.T) {
 			t.Fatalf("compared with the wrong predecessor: %+v", got)
 		}
 	})
+	t.Run("a fork that repeats the whole history does not hide the predecessor", func(t *testing.T) {
+		fork := append(append([]string{}, main...), `{"type":"message","role":"user","content":[{"type":"input_text","text":"suggest"}]}`)
+		want(t, step(t, diagRequest("sol", diagHigh, `[]`, fork...), "key", "", 0, 3400), causeTools, "miss")
+		main = append(main, diagCall(5), diagOutput(5))
+		got := step(t, diagRequest("sol", diagHigh, diagTools, main...), "key", "", 3300, 10)
+		want(t, got, causeNone, "hit")
+		if got.common != len(main)-2 {
+			t.Fatalf("compared with the fork: %+v", got)
+		}
+	})
 	t.Run("effort change", func(t *testing.T) {
 		main = append(main, diagCall(3), diagOutput(3))
 		got := step(t, diagRequest("sol", "medium", diagTools, main...), "key", "", 0, 3300)
@@ -102,6 +112,16 @@ func TestCacheDiagnosticsCauses(t *testing.T) {
 		want(t, step(t, diagRequest("terra", "medium", `[]`, main...), "key", "", 0, 3300), causeNewChain, "n/a")
 		want(t, step(t, diagRequest("sol", "medium", `[]`, main...), "key", "", 3300, 0), causeNone, "hit")
 	})
+	t.Run("client roles and efforts are not logged", func(t *testing.T) {
+		odd := append(append([]string{}, main[:2]...), `{"type":"message","role":"acme_codename","content":[]}`)
+		got := step(t, diagRequest("sol", "acme_effort", `[]`, odd...), "key", "", 0, 3300)
+		if got.diffKind != labelOther || got.prevEffort != "medium" {
+			t.Fatalf("record: %+v", got)
+		}
+		if probe := diag.probe(diagRequest("sol", "acme_effort", `[]`, odd...), "key", ""); probe.shape.effort != labelOther {
+			t.Fatalf("effort label = %q", probe.shape.effort)
+		}
+	})
 	t.Run("missing cache key", func(t *testing.T) {
 		want(t, step(t, diagRequest("sol", "medium", `[]`, main...), "", "", 0, 3300), causeNoKey, "n/a")
 	})
@@ -113,13 +133,62 @@ func TestCacheDiagnosticsCauses(t *testing.T) {
 
 func TestCacheDiagnosticsBoundsChains(t *testing.T) {
 	diag := newCacheDiagnostics()
+	clock := time.Unix(1_800_000_000, 0)
+	diag.now = func() time.Time { return clock }
+	observe := func(key string) {
+		clock = clock.Add(time.Second)
+		diag.observe(diag.probe(diagRequest("sol", diagHigh, diagTools, diagDeveloper), key, ""), tokenCounts{input: 3000})
+	}
+	chainOf := func(key string) string {
+		return diag.probe(diagRequest("sol", diagHigh, diagTools), key, "").chain + "\x00sol"
+	}
 	for i := range diagChains + 10 {
-		probe := diag.probe(diagRequest("sol", diagHigh, diagTools, diagDeveloper), "key-"+strconv.Itoa(i), "")
-		diag.observe(probe, tokenCounts{input: 3000})
+		observe("key-" + strconv.Itoa(i))
+		if i == 0 {
+			continue
+		}
+		observe("key-0") // keep the first chain in use
 	}
-	if len(diag.chains) != diagChains {
-		t.Fatalf("chains = %d, want %d", len(diag.chains), diagChains)
+	if len(diag.chains) != diagChains || diag.chains[chainOf("key-0")] == nil || diag.chains[chainOf("key-1")] != nil {
+		t.Fatalf("chains = %d; the least recently used must go first", len(diag.chains))
 	}
+	clock = clock.Add(diagMaxAge + time.Second)
+	observe("key-new")
+	if len(diag.chains) != 1 {
+		t.Fatalf("expired chains were kept: %d", len(diag.chains))
+	}
+}
+
+func TestCacheDiagnosticsSkips(t *testing.T) {
+	diag := newCacheDiagnostics()
+	t.Run("an oversized input is not measured", func(t *testing.T) {
+		items := make([]string, diagMaxItems+1)
+		for i := range items {
+			items[i] = diagUser
+		}
+		if diag.probe(diagRequest("sol", diagHigh, diagTools, items...), "key", "") != nil {
+			t.Fatal("oversized input was measured")
+		}
+	})
+	t.Run("a quiet log gets no probe", func(t *testing.T) {
+		server := &Server{cacheDiag: diag, logger: slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+		w := &responseSummary{}
+		server.probeCache(w, request(http.MethodPost, messagesPath, "{}"), diagRequest("sol", diagHigh, diagTools, diagUser), "key", true)
+		if w.cacheProbe != nil {
+			t.Fatal("probe made for a log that drops its record")
+		}
+	})
+	t.Run("a failed request is not remembered", func(t *testing.T) {
+		var logs bytes.Buffer
+		server := &Server{cacheDiag: diag, logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+		w := &responseSummary{cacheProbe: diag.probe(diagRequest("sol", diagHigh, diagTools, diagUser), "key", ""), usage: &usageTap{seen: true}}
+		for _, result := range []string{outcomeUpstreamErr, outcomeBroken, outcomeClientClosed} {
+			server.logCacheDiagnostics(t.Context(), w, result)
+		}
+		if len(diag.chains) != 0 || logs.Len() != 0 {
+			t.Fatalf("failed requests were recorded: %s", logs.String())
+		}
+	})
 }
 
 func TestAgentHeader(t *testing.T) {

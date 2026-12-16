@@ -108,7 +108,7 @@ This is a configuration reload, not a binary upgrade, forced reset or crash reco
 
 `log_level` is optional: `trace`, `debug`, `info`, `warn` or `error`. Without it, a foreground terminal uses `debug`, which shows each successful generation, and a detached managed broker uses `info`, which shows problems, summaries and short successful Messages records. See [Logs](#logs) for what each level adds.
 
-`cache_diagnostics` is optional and defaults to `false`. When `true`, each completed request on a `codex_oauth` route adds one `codex_cache` record at `info`. See [Codex cache records](#codex-cache-records). It needs `log_level` `info` or lower.
+`cache_diagnostics` is optional and defaults to `false`. When `true`, each completed request on a `codex_oauth` route adds one `codex_cache` record at `info`. See [Codex cache records](#codex-cache-records). With a `log_level` above `info` it does nothing.
 
 `response_header_timeout` defaults to `180s` and accepts 1 second to 10 minutes. It is how long one upstream try may take to start answering. Raise it for a provider that queues requests under load. It covers the wait after the request was sent; a dial or TLS handshake that stalls fails with 504 after its own 10 seconds.
 
@@ -355,7 +355,7 @@ Successful generation records are short at `info` and detailed at `debug` or `tr
 
 ### Codex cache records
 
-With `runtime.cache_diagnostics`, the relay compares each completed `codex_oauth` request with the previous request of the same chain and model. A chain is one Claude Code session and one agent: the main conversation, or one subagent identified by the `X-Claude-Code-Agent-Id` request header. The relay keeps up to 128 chains in memory for at most 6 hours. A restart or configuration reload clears them. The record contains hashes, counts and item kinds only. It never contains request text, tool names, session IDs or agent IDs.
+With `runtime.cache_diagnostics`, the relay compares each completed `codex_oauth` request with the previous request of the same chain and model. A chain is one Claude Code session and one agent: the main conversation, or one subagent identified by the `X-Claude-Code-Agent-Id` request header. The relay keeps the last two requests of up to 128 chain and model pairs in memory and drops them after 6 hours. A restart or configuration reload clears them. Requests with more than 50,000 input items are not measured. The record contains an opaque chain label, counts, and item kinds, effort and tier from fixed lists; any other value shows as `other`. It never contains request text, tool names, session IDs or agent IDs.
 
 | Field | Meaning |
 | ----- | ------- |
@@ -370,7 +370,7 @@ With `runtime.cache_diagnostics`, the relay compares each completed `codex_oauth
 | `new_endings` | Input items after the common part that end a user message, a tool output group or the initial developer block. OpenAI documents a cache lookback of 20 such endings for GPT-5.6 and later. |
 | `input_tokens`, `cache_read_tokens`, `previous_prompt_tokens`, `gap` | Usage of this request, prompt size of the previous one and the time between them |
 
-The relay compares with the closest of the last two requests of the chain, so one auxiliary request between two steps does not hide the real predecessor. A `miss` with cause `none` means the request kept the previous prefix unchanged and the provider still did not read it from cache.
+The relay compares with the earlier request that this one extends in full, else the one with the longest common part, so an auxiliary request between two steps does not hide the real predecessor. A `miss` with cause `none` means the request kept the previous prefix unchanged and the provider still did not read it from cache. Failed and interrupted requests are not compared or remembered. An interrupted request can still leave a provider cache entry; the next record then compares with the request before it.
 
 ### Stats
 

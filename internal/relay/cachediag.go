@@ -8,6 +8,7 @@ import (
 	"hash/maphash"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ const (
 	diagPerChain   = 2 // tolerate one interleaved auxiliary request
 	diagMaxAge     = 6 * time.Hour
 	diagMinPrompt  = 2000
+	diagMaxItems   = 50_000 // bounds the memory of one remembered request
 	agentIDHeader  = "X-Claude-Code-Agent-Id"
 	maxAgentIDSize = 64
 )
@@ -38,24 +40,58 @@ const (
 	causeNone         = "none"
 )
 
-// Input item kinds that can end an implicit cache lookup boundary.
+// inputKind classifies an input item from a fixed list, so the log never
+// echoes a client-chosen role or type.
+type inputKind uint8
+
 const (
-	kindDeveloper  = "message:developer"
-	kindUser       = "message:user"
-	kindToolOutput = "function_call_output"
+	kindOther inputKind = iota
+	kindUser
+	kindAssistant
+	kindDeveloper
+	kindSystem
+	kindCall
+	kindToolOutput
+	kindReasoning
+	kindInvalid
 )
+
+const (
+	labelOther    = "other"
+	itemCall      = "function_call"
+	itemReasoning = "reasoning"
+)
+
+var inputKindNames = [...]string{labelOther, "message:user", "message:assistant", "message:developer", "message:system",
+	itemCall, "function_call_output", itemReasoning, "invalid"}
+
+func (k inputKind) String() string { return inputKindNames[k] }
+
+// Logged settings come from fixed lists too.
+var (
+	diagEfforts = map[string]bool{"none": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true}
+	diagTiers   = map[string]bool{"auto": true, "default": true, "flex": true, "priority": true, "scale": true}
+)
+
+func knownLabel(known map[string]bool, value string) string {
+	if value == "" || known[value] {
+		return value
+	}
+	return labelOther
+}
 
 type cacheShape struct {
 	model, effort, tier         string
 	tools, format, instructions uint64
 	items                       []uint64
-	kinds                       []string
+	kinds                       []inputKind
 }
 
 // cacheProbe is one request's shape, measured before it is sent.
 type cacheProbe struct {
 	chain    string // opaque: derived from the relay cache key, never a session ID
 	subagent bool
+	count    int // input items
 	shape    cacheShape
 }
 
@@ -98,25 +134,26 @@ func (d *cacheDiagnostics) probe(converted []byte, cacheKey, agentID string) *ca
 			Effort string `json:"effort"`
 		} `json:"reasoning"`
 	}
-	if json.Unmarshal(converted, &request) != nil {
+	if json.Unmarshal(converted, &request) != nil || len(request.Input) > diagMaxItems {
 		return nil
 	}
-	probe := &cacheProbe{subagent: agentID != ""}
-	if cacheKey != "" {
-		sum := sha256.Sum256([]byte(cacheKey + "\x00" + agentID))
-		probe.chain = hex.EncodeToString(sum[:4])
-	}
+	probe := &cacheProbe{subagent: agentID != "", count: len(request.Input)}
 	shape := &probe.shape
-	shape.model, shape.tier = boundedLabel(request.Model), tokenLabel(request.Tier)
-	shape.effort = tokenLabel(request.Reasoning.Effort)
+	shape.model, shape.tier = boundedLabel(request.Model), knownLabel(diagTiers, request.Tier)
+	shape.effort = knownLabel(diagEfforts, request.Reasoning.Effort)
+	if cacheKey == "" {
+		return probe // nothing to compare with
+	}
+	sum := sha256.Sum256([]byte(cacheKey + "\x00" + agentID))
+	probe.chain = hex.EncodeToString(sum[:4])
 	shape.tools = d.hash(request.Tools, request.ToolChoice, request.Parallel)
 	shape.format = d.hash(request.Text)
 	shape.instructions = d.hash(request.Instructions)
 	shape.items = make([]uint64, len(request.Input))
-	shape.kinds = make([]string, len(request.Input))
+	shape.kinds = make([]inputKind, len(request.Input))
 	for i, item := range request.Input {
 		shape.items[i] = d.hash(item)
-		shape.kinds[i] = itemKind(item)
+		shape.kinds[i] = kindOf(item)
 	}
 	return probe
 }
@@ -131,46 +168,34 @@ func (d *cacheDiagnostics) hash(parts ...[]byte) uint64 {
 	return h.Sum64()
 }
 
-func itemKind(item []byte) string {
+func kindOf(item []byte) inputKind {
 	var head struct {
 		Type string `json:"type"`
 		Role string `json:"role"`
 	}
 	if json.Unmarshal(item, &head) != nil {
-		return "invalid"
+		return kindInvalid
 	}
-	kind := tokenLabel(head.Type)
-	if kind == "" {
-		return "other"
-	}
-	if role := tokenLabel(head.Role); role != "" {
-		kind += ":" + role
-	}
-	return kind
-}
-
-// endingAt reports whether item i ends a message OpenAI can use as an implicit
-// cache lookup boundary: a user message, the last tool response of a
-// consecutive group, or the last developer message of the initial group.
-func endingAt(kinds []string, i int) bool {
-	next := ""
-	if i+1 < len(kinds) {
-		next = kinds[i+1]
-	}
-	switch kinds[i] {
-	case kindUser:
-		return true
-	case kindToolOutput:
-		return next != kindToolOutput
-	case kindDeveloper:
-		for _, kind := range kinds[:i] {
-			if kind != kindDeveloper {
-				return false
-			}
+	switch head.Type {
+	case "message":
+		switch head.Role {
+		case "user":
+			return kindUser
+		case "assistant":
+			return kindAssistant
+		case "developer":
+			return kindDeveloper
+		case "system":
+			return kindSystem
 		}
-		return next != kindDeveloper
+	case itemCall:
+		return kindCall
+	case "function_call_output":
+		return kindToolOutput
+	case itemReasoning:
+		return kindReasoning
 	}
-	return false
+	return kindOther
 }
 
 // cacheRecord is the outcome of one observed request.
@@ -186,28 +211,28 @@ type cacheRecord struct {
 // chain on the same model, then remembers it.
 func (d *cacheDiagnostics) observe(probe *cacheProbe, tokens tokenCounts) cacheRecord {
 	shape := probe.shape
-	record := cacheRecord{items: len(shape.items), diffKind: "-", result: "n/a", cause: causeNoKey}
+	record := cacheRecord{items: probe.count, diffKind: "-", result: "n/a", cause: causeNoKey}
 	if probe.chain == "" {
 		return record
 	}
 	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.prune(now)
 	key := probe.chain + "\x00" + shape.model
-	chain := d.chains[key]
 	var prev *diagEntry
-	if chain != nil {
-		// Prefer the entry this request extends furthest, then the newest: an
-		// auxiliary request between two chain steps must not hide the real
+	if chain := d.chains[key]; chain != nil {
+		// Prefer an entry this request extends in full, then the longest common
+		// part, then the newest. An auxiliary request between two chain steps,
+		// even one that repeats the whole history, must not hide the real
 		// predecessor.
-		best := -1
+		best, bestFull := -1, false
 		for i := range chain.recent {
 			entry := &chain.recent[i]
-			if now.Sub(entry.at) > diagMaxAge {
-				continue
-			}
-			if common := commonPrefix(entry.shape.items, shape.items); common >= best {
-				prev, best = entry, common
+			common := commonPrefix(entry.shape.items, shape.items)
+			full := common == len(entry.shape.items)
+			if full && !bestFull || full == bestFull && common >= best {
+				prev, best, bestFull = entry, common, full
 			}
 		}
 	}
@@ -224,7 +249,7 @@ func (d *cacheDiagnostics) observe(probe *cacheProbe, tokens tokenCounts) cacheR
 			record.prevEffort = prev.shape.effort
 		}
 		if record.common < len(shape.kinds) && record.common < len(prev.shape.items) {
-			record.diffKind = shape.kinds[record.common]
+			record.diffKind = shape.kinds[record.common].String()
 		}
 		prompt := tokens.input + tokens.cacheRead + tokens.cacheWrite
 		if prev.prompt > diagMinPrompt && prompt*10 >= prev.prompt*9 {
@@ -240,6 +265,16 @@ func (d *cacheDiagnostics) observe(probe *cacheProbe, tokens tokenCounts) cacheR
 	}
 	d.remember(key, diagEntry{shape: shape, prompt: tokens.input + tokens.cacheRead + tokens.cacheWrite, at: now}, now)
 	return record
+}
+
+// prune drops expired entries and the chains they leave empty.
+func (d *cacheDiagnostics) prune(now time.Time) {
+	for key, chain := range d.chains {
+		chain.recent = slices.DeleteFunc(chain.recent, func(entry diagEntry) bool { return now.Sub(entry.at) > diagMaxAge })
+		if len(chain.recent) == 0 {
+			delete(d.chains, key)
+		}
+	}
 }
 
 func (d *cacheDiagnostics) remember(key string, entry diagEntry, now time.Time) {
@@ -292,11 +327,32 @@ func commonPrefix(a, b []uint64) int {
 	return n
 }
 
-func countEndings(kinds []string, from int) int {
+// countEndings counts the items from index from that end a message OpenAI can
+// use as an implicit cache lookup boundary: a user message, the last tool
+// response of a consecutive group, or the last developer message of the
+// initial group.
+func countEndings(kinds []inputKind, from int) int {
+	initial := 0
+	for initial < len(kinds) && kinds[initial] == kindDeveloper {
+		initial++
+	}
 	count := 0
 	for i := from; i < len(kinds); i++ {
-		if endingAt(kinds, i) {
+		next := kindOther
+		if i+1 < len(kinds) {
+			next = kinds[i+1]
+		}
+		switch kinds[i] {
+		case kindUser:
 			count++
+		case kindToolOutput:
+			if next != kindToolOutput {
+				count++
+			}
+		case kindDeveloper:
+			if i == initial-1 {
+				count++
+			}
 		}
 	}
 	return count
@@ -321,15 +377,18 @@ func (r cacheRecord) attrs(probe *cacheProbe, tokens tokenCounts) []slog.Attr {
 	return attrs
 }
 
-// probeCache measures a translated Codex request when diagnostics are on.
+// probeCache measures a translated Codex request when diagnostics are on and
+// the log keeps their records.
 func (s *Server) probeCache(w *responseSummary, r *http.Request, converted []byte, cacheKey string, codex bool) {
-	if s.cacheDiag != nil && codex {
+	if s.cacheDiag != nil && codex && s.logger != nil && s.logger.Enabled(r.Context(), slog.LevelInfo) {
 		w.cacheProbe = s.cacheDiag.probe(converted, cacheKey, agentHeader(r.Header))
 	}
 }
 
 // logCacheDiagnostics records one completed Codex request. Failed and
-// interrupted requests write no cache entry, so they are not compared.
+// interrupted requests are neither compared nor remembered. An interrupted
+// request can still leave an upstream cache entry; the next record is then
+// compared with the request before it.
 func (s *Server) logCacheDiagnostics(ctx context.Context, w *responseSummary, result string) {
 	probe := w.cacheProbe
 	if probe == nil || s.cacheDiag == nil || result != outcomeOK || w.usage == nil || !w.usage.seen {
