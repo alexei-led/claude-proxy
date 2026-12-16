@@ -22,6 +22,7 @@ import (
 const (
 	codexTestAccount  = "codex-account"
 	testTLSServerName = "example.com"
+	codexTestEndpoint = "https://codex.test/backend-api/codex/responses"
 )
 
 func codexToken(t *testing.T, expires time.Time) string {
@@ -143,7 +144,7 @@ func TestCodexConfig(t *testing.T) {
 
 func TestCodexRoute(t *testing.T) {
 	previous := codexEndpoint
-	codexEndpoint = "https://codex.test/backend-api/codex/responses"
+	codexEndpoint = codexTestEndpoint
 	t.Cleanup(func() { codexEndpoint = previous })
 	access := codexToken(t, time.Now().Add(time.Hour))
 	file := writeFixture(t, "auth.json", codexCLIStore(t, access), 0o600)
@@ -296,7 +297,7 @@ func TestCodexCacheNamespace(t *testing.T) {
 
 func TestCodexRouteRequiresCredential(t *testing.T) {
 	previous := codexEndpoint
-	codexEndpoint = "https://codex.test/backend-api/codex/responses"
+	codexEndpoint = codexTestEndpoint
 	t.Cleanup(func() { codexEndpoint = previous })
 	file := writeFixture(t, "auth.json", codexCLIStore(t, codexToken(t, time.Now().Add(time.Hour))), 0o600)
 	config, err := LoadConfig(codexConfig(t, `{"mode":"codex_oauth","credential_file":"`+file+`"}`))

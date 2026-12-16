@@ -65,6 +65,7 @@ type runtimeConfig struct {
 	ResponseHeaderTimeout string `json:"response_header_timeout,omitempty"`
 	LogLevel              string `json:"log_level,omitempty"`
 	ManagedFixedEndpoint  bool   `json:"managed_fixed_endpoint,omitempty"`
+	CacheDiagnostics      bool   `json:"cache_diagnostics,omitempty"`
 }
 
 type fileConfig struct {
@@ -109,6 +110,7 @@ type Config struct {
 	logLevel       *slog.Level // nil: the caller's default for its log destination
 	fingerprint    [32]byte
 	managedFixed   bool
+	cacheDiag      bool
 }
 
 // Profile returns the selected profile label.
@@ -151,7 +153,7 @@ func LoadConfig(path string) (*Config, error) {
 		profile: raw.Profile, listen: raw.Listen, token: token, routerProvider: raw.RouterProvider,
 		models:      make(map[string]model, len(raw.Models)),
 		idleTimeout: settings.idle, concurrency: settings.limit, headerWait: settings.headerWait, logLevel: settings.logLevel,
-		managedFixed: raw.Runtime.ManagedFixedEndpoint,
+		managedFixed: raw.Runtime.ManagedFixedEndpoint, cacheDiag: raw.Runtime.CacheDiagnostics,
 	}
 	for id, entry := range raw.Models {
 		route, ok := compiled[entry.Upstream]
@@ -460,7 +462,7 @@ func validateConfigJSON(body []byte) error {
 	}
 	if value, exists := root["runtime"]; exists {
 		runtime, ok := value.(map[string]any)
-		if !ok || !onlyFields(runtime, "idle_timeout", "max_inflight", "response_header_timeout", "log_level", "managed_fixed_endpoint") {
+		if !ok || !onlyFields(runtime, "idle_timeout", "max_inflight", "response_header_timeout", "log_level", "managed_fixed_endpoint", "cache_diagnostics") {
 			return errors.New("unknown runtime fields")
 		}
 	}

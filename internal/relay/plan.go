@@ -201,6 +201,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 		localError(w, http.StatusBadRequest)
 		return
 	}
+	s.probeCache(w, r, converted, cacheKey, codex != nil)
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, io.NopCloser(bytes.NewReader(converted)))
 	if err != nil {
 		localError(w, http.StatusBadGateway)
