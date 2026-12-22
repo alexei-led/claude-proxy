@@ -1,11 +1,13 @@
 package chatgpt
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1095,6 +1097,8 @@ func TestCodexPersistFailureKeepsRotatedGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var events bytes.Buffer
+	source.SetLogger("plan", slog.New(slog.NewTextHandler(&events, nil)))
 	first, err := source.Access(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -1111,6 +1115,16 @@ func TestCodexPersistFailureKeepsRotatedGrant(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("refresh calls = %d", calls.Load())
+	}
+	for _, event := range []string{eventRefreshStarted, eventRefreshSucceeded, eventPersistFailed, eventFallback} {
+		if count := strings.Count(events.String(), `msg="`+event+`" upstream=plan`); count != 1 {
+			t.Errorf("%q logged %d times:\n%s", event, count, events.String())
+		}
+	}
+	for _, secret := range []string{first.Token, codexTestRefresh, codexTestRefreshNew, codexTestAccount, path} {
+		if strings.Contains(events.String(), secret) {
+			t.Fatalf("audit events leak %q", secret)
+		}
 	}
 }
 

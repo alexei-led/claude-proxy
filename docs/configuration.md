@@ -193,7 +193,7 @@ It removes this header before the upstream request.
 
 For `codex_oauth`, recognized Claude session metadata produces a relay-scoped cache key. The key changes when a new relay process starts. A compatible `claude-proxy restart` reloads configuration in the same process and preserves the key for an unchanged session and credential. Without a recognized session ID, no cache key is sent. Cache hits depend on the upstream provider.
 
-`codex_oauth` requires `https://chatgpt.com/backend-api/codex/responses` and exactly one of `credential_file` or `codex_home`. `codex_home` names a directory containing `auth.json`; use it for separate homes such as `~/.codex` and `~/.codex-work`. `credential_file` names an `auth.json` directly; add `credential` to select a Pi provider key such as `openai-codex-work`. Add as many upstreams as you have credentials. The file must be owner-controlled, mode `0600` or `0400`, and not a symlink. When the access token is close to expiry, the proxy refreshes under the same file lock as Codex or Pi and writes the rotated tokens back. A read-only file is not renewed.
+`codex_oauth` requires `https://chatgpt.com/backend-api/codex/responses` and exactly one of `credential_file` or `codex_home`. `codex_home` names a directory containing `auth.json`; use it for separate homes such as `~/.codex` and `~/.codex-work`. `credential_file` names an `auth.json` directly; add `credential` to select a Pi provider key such as `openai-codex-work`. Add as many upstreams as you have credentials. The file must be owner-controlled, mode `0600` or `0400`, and not a symlink. When the access token is close to expiry, the proxy refreshes under the same file lock as Codex or Pi and writes the rotated tokens back. A read-only file is not renewed. Refresh and fallback are logged; see [Credential records](#credential-records).
 
 `oauth_passthrough` routes retain the client protocol, app and organization context.
 They remove conflicting API keys, cookies and proxy credentials.
@@ -396,6 +396,24 @@ Each server counts requests per path, model and upstream from its start: outcome
 - `status` returns the counts since start or the last successful fixed-endpoint restart in its `stats` field. It also returns current `registered_clients`, `active_requests` and `tracking_uncertain` values. Traffic summaries include these current values too.
 - Registered clients are processes launched through `claude-proxy run`, including clients of a foreground server. They may be waiting for input or tools. Direct, manually configured clients are not registered; the display marks that limit. Active requests include direct clients and live streams, not idle HTTP connections. A `tracking_uncertain` value of `true` means at least one registered process could not be verified.
 - Every 5 minutes, and once at shutdown, the log gets one `info` summary per route that had traffic in that period. Intervals without new traffic emit no summary. Catalog reads are left out. An idle live view does not redisplay these historical summaries; its current counts remain visible.
+
+### Credential records
+
+`codex_oauth` upstreams log what happens to the reused credential. Each record names the upstream and can have a `category`. It never has a token, account, email, path or file content.
+
+| Record                              | Level  | Meaning                                                                    |
+| ----------------------------------- | ------ | -------------------------------------------------------------------------- |
+| `credential refresh started`        | `info` | A token exchange began                                                     |
+| `credential refresh succeeded`      | `info` | The provider issued a new grant                                            |
+| `credential refresh failed`         | `warn` | `category` is `rejected`, `unavailable` or `invalid_token`                 |
+| `credential rotated by owner`       | `info` | Codex or Pi saved a newer grant after our exchange failed                  |
+| `credential lock unavailable`       | `warn` | The owner's lock timed out or could not be taken                           |
+| `credential store is not writable`  | `warn` | The token cannot be renewed                                                |
+| `credential persist failed`         | `warn` | The new grant is only in memory and is lost if the process stops           |
+| `credential repaired`               | `info` | A grant held in memory was saved                                           |
+| `credential fallback in use`        | `warn` | `category` is `current_token` (older token) or `memory_grant` (unsaved)    |
+
+The lock, store, persist and fallback records appear once per affected grant, not once per request.
 
 ### Content limits
 
