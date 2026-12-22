@@ -91,6 +91,9 @@ func (handler *Handler) Handle(_ context.Context, record slog.Record) error {
 		if category := value("category"); category != "" {
 			message += ": " + category
 		}
+		if upstream := text(values, "upstream"); upstream != "" {
+			message += "  upstream=" + upstream
+		}
 	}
 	label = fmt.Sprintf("%-16s", printable(label))
 	if handler.color {

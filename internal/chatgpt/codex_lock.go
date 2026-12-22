@@ -21,6 +21,10 @@ const (
 	piLockRenew = 5 * time.Second
 )
 
+// piStaleLockOpened is a variable so a test can hold one contender between
+// seeing a stale lock and breaking it.
+var piStaleLockOpened = func() {}
+
 func lockCredential(ctx context.Context, path string, format codexFormat, wait time.Duration) (func(), error) {
 	if format == piAuthFormat {
 		return lockPiCredential(ctx, path, wait)
@@ -30,27 +34,43 @@ func lockCredential(ctx context.Context, path string, format codexFormat, wait t
 
 // lockPiCredential matches proper-lockfile, which Pi uses on auth.json: a
 // directory whose mtime is refreshed while held and whose age marks it stale.
+//
+// Proxy processes additionally hold a flock on the directory inode while they
+// remove it, so only one of them can break or release a given lock. Pi takes no
+// such flock and cannot be excluded: if it judges the same lock stale at the
+// same moment, or our holder is suspended past the threshold, its rmdir can
+// still remove a fresh lock and leave two owners.
 func lockPiCredential(ctx context.Context, path string, wait time.Duration) (func(), error) {
 	lockPath := path + ".lock"
 	deadline := time.Now().Add(wait)
+	var owned *os.File
+	var held os.FileInfo
+	var stamp time.Time
 	for {
 		err := os.Mkdir(lockPath, 0o700)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, fs.ErrExist) {
-			return nil, ErrCodexUnavailable
-		}
-		info, statErr := os.Stat(lockPath)
-		if statErr == nil {
-			if !info.IsDir() {
+		switch {
+		case err == nil:
+			stamp = time.Now()
+			_ = os.Chtimes(lockPath, stamp, stamp)
+			if owned, held, err = confirmPiLock(lockPath); err != nil {
+				_ = os.Remove(lockPath)
 				return nil, ErrCodexUnavailable
 			}
-			if time.Since(info.ModTime()) > piLockStale {
-				if removeErr := os.Remove(lockPath); removeErr == nil {
+		case !errors.Is(err, fs.ErrExist):
+			return nil, ErrCodexUnavailable
+		default:
+			info, statErr := os.Stat(lockPath)
+			if statErr == nil {
+				if !info.IsDir() {
+					return nil, ErrCodexUnavailable
+				}
+				if time.Since(info.ModTime()) > piLockStale && breakStalePiLock(lockPath) {
 					continue
 				}
 			}
+		}
+		if owned != nil {
+			break
 		}
 		if time.Now().After(deadline) {
 			return nil, ErrCodexUnavailable
@@ -60,21 +80,6 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 			return nil, ctx.Err()
 		case <-time.After(codexLockPoll):
 		}
-	}
-	stamp := time.Now()
-	_ = os.Chtimes(lockPath, stamp, stamp)
-	// Keep the acquired directory open: its inode cannot be recycled while the
-	// descriptor is held, so a replacement directory always compares unequal.
-	owned, err := os.Open(lockPath) // #nosec G304 -- the lock path is derived from the validated credential file.
-	if err != nil {
-		_ = os.Remove(lockPath)
-		return nil, ErrCodexUnavailable
-	}
-	held, err := owned.Stat()
-	if err != nil {
-		_ = owned.Close()
-		_ = os.Remove(lockPath)
-		return nil, ErrCodexUnavailable
 	}
 	var mu sync.Mutex
 	last := stamp
@@ -109,6 +114,10 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 		mu.Lock()
 		lastRenewal := last
 		mu.Unlock()
+		// A contender holding the flock judged this lock stale and owns removal.
+		if !flockDirectory(owned) {
+			return
+		}
 		info, err := os.Stat(lockPath)
 		if err != nil || !sameFile(info, held) {
 			return
@@ -118,6 +127,63 @@ func lockPiCredential(ctx context.Context, path string, wait time.Duration) (fun
 		}
 	}
 	return release, nil
+}
+
+// confirmPiLock opens the lock directory just created and checks that the path
+// still names it. A nil file without an error means another contender replaced it.
+func confirmPiLock(lockPath string) (*os.File, os.FileInfo, error) {
+	// Keep the acquired directory open: its inode cannot be recycled while the
+	// descriptor is held, so a replacement directory always compares unequal.
+	owned, err := openLockDirectory(lockPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	held, err := owned.Stat()
+	if err != nil {
+		_ = owned.Close()
+		return nil, nil, err
+	}
+	if info, err := os.Stat(lockPath); err != nil || !sameFile(info, held) {
+		_ = owned.Close()
+		return nil, nil, nil //nolint:nilerr // Already replaced; the caller waits again.
+	}
+	return owned, held, nil
+}
+
+// breakStalePiLock removes a stale lock only while this contender holds the
+// flock on its inode and the path still names that same, still stale, inode.
+func breakStalePiLock(lockPath string) bool {
+	dir, err := openLockDirectory(lockPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = dir.Close() }()
+	piStaleLockOpened()
+	if !flockDirectory(dir) {
+		return false
+	}
+	held, err := dir.Stat()
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(lockPath)
+	if err != nil || !sameFile(info, held) || time.Since(info.ModTime()) <= piLockStale {
+		return false
+	}
+	return os.Remove(lockPath) == nil
+}
+
+func openLockDirectory(path string) (*os.File, error) {
+	// #nosec G304 -- the lock path is derived from the validated credential file.
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+}
+
+// flockDirectory takes the flock without waiting; closing dir releases it.
+func flockDirectory(dir *os.File) bool {
+	return unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil // #nosec G115 -- a file descriptor fits an int.
 }
 
 // sameFile reports whether info still names the held lock directory.

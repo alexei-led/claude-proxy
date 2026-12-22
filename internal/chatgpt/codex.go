@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -104,6 +105,64 @@ type CodexSource struct {
 	fallbackFor  string
 	fallbackID   string
 	persistAfter time.Time
+	logger       *slog.Logger
+	// reported holds the problems already logged for the refresh token
+	// reportedFor, so requests that hit the same state add no records.
+	reportedFor string
+	reported    map[string]bool
+}
+
+// Audit events carry only the upstream name and a fixed category, never a
+// token, account, path or file content.
+const (
+	eventRefreshStarted   = "credential refresh started"
+	eventRefreshSucceeded = "credential refresh succeeded"
+	eventRefreshFailed    = "credential refresh failed"
+	eventOwnerRotated     = "credential rotated by owner"
+	eventLockUnavailable  = "credential lock unavailable"
+	eventNotWritable      = "credential store is not writable"
+	eventPersistFailed    = "credential persist failed"
+	eventRepaired         = "credential repaired"
+	eventFallback         = "credential fallback in use"
+	fallbackCurrentToken  = "current_token"
+	fallbackMemoryGrant   = "memory_grant"
+)
+
+// SetLogger sends credential audit events to logger under the upstream name.
+// A nil logger discards them.
+func (s *CodexSource) SetLogger(upstream string, logger *slog.Logger) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logger = nil
+	if logger != nil {
+		s.logger = logger.With("upstream", upstream)
+	}
+}
+
+func (s *CodexSource) event(level slog.Level, message, category string) {
+	if s.logger == nil {
+		return
+	}
+	var attrs []any
+	if category != "" {
+		attrs = []any{slog.String("category", category)}
+	}
+	if level == slog.LevelWarn {
+		s.logger.Warn(message, attrs...)
+		return
+	}
+	s.logger.Info(message, attrs...)
+}
+
+// warnOnce logs a problem once for each refresh token it affects.
+func (s *CodexSource) warnOnce(refresh, message, category string) {
+	if s.reported == nil || s.reportedFor != refresh {
+		s.reportedFor, s.reported = refresh, map[string]bool{}
+	}
+	if key := message + "/" + category; !s.reported[key] {
+		s.reported[key] = true
+		s.event(slog.LevelWarn, message, category)
+	}
 }
 
 // NewCodexSource validates the selected credential without contacting OpenAI.
@@ -187,6 +246,7 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 	}
 	repairing := s.fallback != nil && s.fallbackFor == credential.refresh
 	if repairing && now.Before(s.persistAfter) && now.Before(s.fallback.expires) {
+		s.warnOnce(credential.refresh, eventFallback, fallbackMemoryGrant)
 		return *s.fallback, nil
 	}
 	if !repairing {
@@ -195,6 +255,7 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		}
 		if now.Before(s.retryAfter) {
 			if now.Before(credential.expires) {
+				s.warnOnce(credential.refresh, eventFallback, fallbackCurrentToken)
 				return credential, nil
 			}
 			return codexCredential{}, ErrCodexUnavailable
@@ -234,15 +295,23 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 		return codexCredential{}, err
 	}
 	if err = requireWritable(s.file); err != nil {
+		s.warnOnce(credential.refresh, eventNotWritable, "")
 		// An unwritable store cannot be renewed; use the token until it expires.
 		if time.Now().Before(credential.expires) {
+			s.warnOnce(credential.refresh, eventFallback, fallbackCurrentToken)
 			return credential, nil
 		}
 		return codexCredential{}, ErrCodexCredentials
 	}
 	spent := credential.refresh
+	s.event(slog.LevelInfo, eventRefreshStarted, "")
 	tokens, err := s.exchange(ctx, spent)
 	if err != nil {
+		category := "rejected"
+		if errors.Is(err, ErrCodexUnavailable) {
+			category = "unavailable"
+		}
+		s.event(slog.LevelWarn, eventRefreshFailed, category)
 		if errors.Is(err, ErrCodexCredentials) {
 			s.spent, s.spentErr = spent, err
 			// The owning tool commits its own exchange under this same lock;
@@ -251,6 +320,7 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 			unlock()
 			if rotated, ok := s.awaitRotation(ctx, spent); ok {
 				s.forgetSpent()
+				s.event(slog.LevelInfo, eventOwnerRotated, "")
 				return rotated, nil
 			}
 		}
@@ -258,6 +328,7 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 			s.retryAfter = time.Now().Add(codexRefreshRetry)
 		}
 		if time.Now().Before(credential.expires) {
+			s.warnOnce(spent, eventFallback, fallbackCurrentToken)
 			return credential, nil
 		}
 		return codexCredential{}, err
@@ -269,8 +340,11 @@ func (s *CodexSource) renew(ctx context.Context, credential codexCredential) (co
 func (s *CodexSource) settle(credential codexCredential, spent string, tokens codexTokens) (codexCredential, error) {
 	account, _, err := tokenIdentity(tokens.access)
 	if err != nil || account == "" {
+		s.event(slog.LevelWarn, eventRefreshFailed, "invalid_token")
 		return codexCredential{}, ErrCodexCredentials
 	}
+	s.event(slog.LevelInfo, eventRefreshSucceeded, "")
+	s.reported = nil
 	rotated := credential
 	rotated.access = tokens.access
 	rotated.refresh = tokens.refresh
@@ -282,6 +356,8 @@ func (s *CodexSource) settle(credential codexCredential, spent string, tokens co
 		s.fallback, s.fallbackFor, s.fallbackID = &rotated, spent, tokens.id
 		s.persistAfter = time.Now().Add(codexPersistRetry)
 		s.spent, s.spentErr = spent, ErrCodexCredentials
+		s.warnOnce(spent, eventPersistFailed, "")
+		s.warnOnce(spent, eventFallback, fallbackMemoryGrant)
 		return rotated, nil //nolint:nilerr // The rotated grant is served from memory while write-back is retried.
 	}
 	s.forgetSpent()
@@ -292,13 +368,18 @@ func (s *CodexSource) settle(credential codexCredential, spent string, tokens co
 // usable when the owner's lock is unavailable or contended.
 func (s *CodexSource) lockFailure(credential codexCredential, repairing bool, err error) (codexCredential, error) {
 	now := time.Now()
+	if errors.Is(err, ErrCodexUnavailable) {
+		s.warnOnce(credential.refresh, eventLockUnavailable, "")
+	}
 	if repairing && now.Before(s.fallback.expires) {
 		s.persistAfter = now.Add(codexPersistRetry)
 	}
 	if s.fallback != nil && s.fallbackFor == credential.refresh && time.Now().Before(s.fallback.expires) {
+		s.warnOnce(credential.refresh, eventFallback, fallbackMemoryGrant)
 		return *s.fallback, nil
 	}
 	if errors.Is(err, ErrCodexUnavailable) && time.Now().Before(credential.expires) {
+		s.warnOnce(credential.refresh, eventFallback, fallbackCurrentToken)
 		return credential, nil
 	}
 	return codexCredential{}, err
@@ -315,6 +396,7 @@ func (s *CodexSource) cached(credential codexCredential) (codexCredential, bool,
 		return codexCredential{}, false, nil
 	}
 	if now.Before(credential.expires) {
+		s.warnOnce(credential.refresh, eventFallback, fallbackCurrentToken)
 		return credential, true, nil
 	}
 	if s.spentErr == nil {
@@ -350,6 +432,7 @@ func (s *CodexSource) repairLocked(credential codexCredential) (codexCredential,
 		return *s.fallback, true
 	}
 	if err := requireWritable(s.file); err != nil {
+		s.warnOnce(credential.refresh, eventPersistFailed, "")
 		s.persistAfter = now.Add(codexPersistRetry)
 		if now.Before(s.fallback.expires) {
 			return *s.fallback, true
@@ -357,6 +440,7 @@ func (s *CodexSource) repairLocked(credential codexCredential) (codexCredential,
 		return credential, false
 	}
 	if err := s.persist(*s.fallback, s.fallbackID); err != nil {
+		s.warnOnce(credential.refresh, eventPersistFailed, "")
 		s.persistAfter = now.Add(codexPersistRetry)
 		if now.Before(s.fallback.expires) {
 			return *s.fallback, true
@@ -366,6 +450,8 @@ func (s *CodexSource) repairLocked(credential codexCredential) (codexCredential,
 	settled := *s.fallback
 	s.clearFallback()
 	s.forgetSpent()
+	s.reported = nil
+	s.event(slog.LevelInfo, eventRepaired, "")
 	if settled.due(now) {
 		return settled, false
 	}

@@ -374,6 +374,33 @@ func TestBusyBrokerCannotStop(t *testing.T) {
 	_ = client.command.Wait()
 }
 
+func TestFailedStartReportsStarterCause(t *testing.T) {
+	privateRuntime(t)
+	binary := buildCLI(t)
+	path, _ := fixture(t, "5m")
+	body, err := os.ReadFile(path) // #nosec G304 -- the test's own configuration.
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixed := strings.Replace(string(body), `"runtime":{`, `"runtime":{"managed_fixed_endpoint":true,`, 1)
+	if err = os.WriteFile(path, []byte(fixed), 0o600); err != nil { // #nosec G703 -- the fixture's own path.
+		t.Fatal(err)
+	}
+	loc, err := fixedLocation(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory in place of the log makes the starter fail before any broker.
+	if err = os.Mkdir(loc.log, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G204 -- Run this test's own build against its own configuration.
+	output, err := exec.CommandContext(t.Context(), binary, "run", "--config", path, "--", "/usr/bin/true").CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "cannot start managed proxy: cannot open private managed log") {
+		t.Fatalf("err = %v, output = %s", err, output)
+	}
+}
+
 func TestCanceledLockWait(t *testing.T) {
 	privateRuntime(t)
 	path, config := fixture(t, "5m")

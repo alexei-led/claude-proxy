@@ -1,6 +1,7 @@
 package managed
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/alexei-led/claude-proxy/internal/relay"
 )
@@ -99,8 +102,12 @@ func Ensure(ctx context.Context, path string, config *relay.Config) (Info, error
 	command := exec.CommandContext(ctx, loc.executable, "managed-start", "--config", loc.config, "--identity", loc.identity)
 	command.Env = brokerEnvironment()
 	command.Stdout = io.Discard
-	command.Stderr = io.Discard
+	diagnostics := &boundedCapture{}
+	command.Stderr = diagnostics
 	if err := command.Run(); err != nil {
+		if cause := starterCause(diagnostics.body); cause != "" {
+			return Info{}, fmt.Errorf("cannot start managed proxy: %s", cause)
+		}
 		return Info{}, errors.New("cannot start managed proxy")
 	}
 	return waitForBroker(ctx, loc)
@@ -137,6 +144,42 @@ func waitForBroker(ctx context.Context, loc location) (Info, error) {
 			return Info{}, errors.New("managed proxy did not become ready; inspect its private runtime log")
 		}
 	}
+}
+
+// maxStarterDiagnostics bounds the starter stderr and the cause taken from it.
+const (
+	maxStarterDiagnostics = 4 << 10
+	maxStarterCause       = 256
+)
+
+type boundedCapture struct{ body []byte }
+
+func (capture *boundedCapture) Write(body []byte) (int, error) {
+	room := maxStarterDiagnostics - len(capture.body)
+	capture.body = append(capture.body, body[:min(room, len(body))]...)
+	return len(body), nil
+}
+
+// starterCause returns only the sanitized category of the starter's own failure
+// record. Any other output, such as a runtime crash, is not repeated.
+func starterCause(output []byte) string {
+	for line := range bytes.Lines(output) {
+		var record struct {
+			Message  string `json:"msg"`
+			Category string `json:"category"`
+		}
+		if json.Unmarshal(line, &record) != nil || record.Message != "startup failed" {
+			continue
+		}
+		cause := strings.Map(func(r rune) rune {
+			if unicode.IsPrint(r) {
+				return r
+			}
+			return -1
+		}, record.Category)
+		return cause[:min(len(cause), maxStarterCause)]
+	}
+	return ""
 }
 
 // The stable lock serializes fixed launches and restart, including launches

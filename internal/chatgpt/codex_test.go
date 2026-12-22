@@ -1,11 +1,13 @@
 package chatgpt
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1093,6 +1095,8 @@ func TestCodexPersistFailureKeepsRotatedGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var events bytes.Buffer
+	source.SetLogger("plan", slog.New(slog.NewTextHandler(&events, nil)))
 	first, err := source.Access(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -1109,6 +1113,66 @@ func TestCodexPersistFailureKeepsRotatedGrant(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("refresh calls = %d", calls.Load())
+	}
+	for _, event := range []string{eventRefreshStarted, eventRefreshSucceeded, eventPersistFailed, eventFallback} {
+		if count := strings.Count(events.String(), `msg="`+event+`" upstream=plan`); count != 1 {
+			t.Errorf("%q logged %d times:\n%s", event, count, events.String())
+		}
+	}
+	for _, secret := range []string{first.Token, codexTestRefresh, codexTestRefreshNew, codexTestAccount, path} {
+		if strings.Contains(events.String(), secret) {
+			t.Fatalf("audit events leak %q", secret)
+		}
+	}
+}
+
+// Two contenders see one stale lock. The first is held before it breaks the
+// lock while the second takes over; the first must leave the new lock alone.
+func TestPiStaleLockRecoveryAdmitsOneOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	lockPath := path + ".lock"
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	seen, resume := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	previous := piStaleLockOpened
+	piStaleLockOpened = func() {
+		if first.CompareAndSwap(false, true) {
+			close(seen)
+			<-resume
+		}
+	}
+	t.Cleanup(func() { piStaleLockOpened = previous })
+	late := make(chan error, 1)
+	go func() {
+		release, err := lockPiCredential(context.Background(), path, 100*time.Millisecond)
+		if err == nil {
+			release()
+		}
+		late <- err
+	}()
+	<-seen
+	release, err := lockPiCredential(t.Context(), path, time.Second)
+	if err != nil {
+		close(resume)
+		t.Fatal(err)
+	}
+	defer release()
+	owned, err := os.Stat(lockPath)
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = <-late; !errors.Is(err, ErrCodexUnavailable) {
+		t.Fatalf("late contender error = %v, want ErrCodexUnavailable", err)
+	}
+	if info, statErr := os.Stat(lockPath); statErr != nil || !sameFile(info, owned) {
+		t.Fatal("late contender removed the new owner's lock")
 	}
 }
 

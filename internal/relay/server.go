@@ -66,6 +66,9 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 	}
 	for _, entry := range config.models {
 		route := entry.upstream
+		if route.codex != nil {
+			route.codex.SetLogger(entry.label, logger)
+		}
 		if route.mode == planMode || route.mode == codexMode {
 			server.hasPlan = true
 			continue
