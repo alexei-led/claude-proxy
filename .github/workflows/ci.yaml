@@ -38,3 +38,6 @@ jobs:
           install-only: true
       - name: Project checks
         run: make check
+      - name: Vulnerability check
+        if: runner.os == 'Linux'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

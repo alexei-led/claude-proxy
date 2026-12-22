@@ -90,6 +90,7 @@ Both CI and release use `make check` as the shared quality gate.
 The lint action installs the pinned binary without a separate lint run.
 `make check` performs schema validation, lint, formatting, vet, tests, race tests,
 build and the module verification and tidy checks.
+PR and main-branch CI also run a pinned `govulncheck` on Linux. It needs network access to the vulnerability database and is not part of `make check`.
 
 The release workflow starts only from a version tag.
 It first requires nonempty committed notes at `docs/releases/<tag>.md`.
