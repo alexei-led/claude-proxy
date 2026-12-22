@@ -126,6 +126,7 @@ There is no fallback to another model or provider.
 
 A response body is never accumulated as a full stream.
 After response commitment, a transport error ends the connection.
+An upstream body that sends no bytes for 10 minutes is aborted. Each read restarts the wait, so a long stream is not cut. One blocked write to the client has the same limit.
 Native forwarding preserves transport failures. The ChatGPT adapter translates explicit upstream failure events to Anthropic errors and treats premature EOF as a broken stream.
 
 ### C4: catalog → mixed router profile

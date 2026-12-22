@@ -47,6 +47,8 @@ type Server struct {
 	cacheSalt         string
 	cacheDiag         *cacheDiagnostics // nil unless runtime.cache_diagnostics is set
 	marks             *returnMarks
+	// streamIdle is streamIdleTimeout; tests shorten it.
+	streamIdle time.Duration
 	// statsEvery is how often a traffic summary is logged; tests shorten it.
 	statsEvery time.Duration
 }
@@ -57,7 +59,7 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 		config: config, logger: logger, transport: newTransport(config.MaxInflight(), config.ResponseHeaderWait()),
 		proxies: make(map[*url.URL]*httputil.ReverseProxy), slots: make(chan struct{}, config.MaxInflight()),
 		catalog: catalog(config), stats: newStats(time.Now()), statsEvery: statsInterval, cacheSalt: rand.Text(),
-		marks: newReturnMarks(),
+		marks: newReturnMarks(), streamIdle: streamIdleTimeout,
 	}
 	if config.cacheDiag {
 		server.cacheDiag = newCacheDiagnostics()
@@ -78,7 +80,7 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	summary := &responseSummary{ResponseWriter: w, start: time.Now(), relayID: rand.Text()}
+	summary := &responseSummary{ResponseWriter: w, start: time.Now(), relayID: rand.Text(), writeWait: s.streamIdle}
 	kind := pathKind(r)
 	defer s.finishRequest(r.Context(), summary, r.Method, kind)
 	if !localAccess(r.Header, s.config.token) {
@@ -134,7 +136,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		localError(summary, http.StatusTooManyRequests)
 		return
 	}
-	s.forward(summary, r, kind)
+	s.forward(summary, r.WithContext(context.WithValue(r.Context(), summaryKey{}, summary)), kind)
 }
 
 // finishRequest records stats and the access log for one request. It must be

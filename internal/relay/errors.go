@@ -27,6 +27,7 @@ type responseSummary struct {
 	retryReasons      []string
 	forwarded         bool          // the request was handed to the upstream proxy
 	ttfb              time.Duration // until upstream response headers reached the client
+	writeWait         time.Duration // limit for one blocked client write; zero is none
 	requestID         string
 	headerModel       string       // reported only by the final upstream x-valar-served-model header
 	writeFailed       bool         // writing to the client failed: the client left
@@ -64,7 +65,9 @@ func (w *responseSummary) Write(body []byte) (int, error) {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
+	lift := w.boundWrite()
 	n, err := w.ResponseWriter.Write(body)
+	lift()
 	w.bytes += n
 	if err != nil {
 		w.writeFailed = true
@@ -79,11 +82,25 @@ func (w *responseSummary) FlushError() error {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
+	lift := w.boundWrite()
 	err := http.NewResponseController(w.ResponseWriter).Flush()
+	lift()
 	if err != nil {
 		w.writeFailed = true
 	}
 	return err
+}
+
+// boundWrite limits the next client write, so a client that stops reading
+// releases its slot. The returned func lifts the limit: a quiet stream stays open.
+func (w *responseSummary) boundWrite() func() {
+	if w.writeWait == 0 {
+		return func() {}
+	}
+	controller := http.NewResponseController(w.ResponseWriter)
+	// A test recorder has no connection to bound.
+	_ = controller.SetWriteDeadline(time.Now().Add(w.writeWait))
+	return func() { _ = controller.SetWriteDeadline(time.Time{}) }
 }
 
 func localError(w http.ResponseWriter, status int) {
