@@ -85,6 +85,10 @@ func TestRunServe(t *testing.T) {
 	if readErr != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(data), "native-id") {
 		t.Fatal("catalog unavailable")
 	}
+	environment, _, err := prepareConnect(t.Context(), []string{configFlag, path, "--", "client"}, nil, preflightClaudeLaunch)
+	if err != nil || environmentMap(environment)[baseURLEnv] != "http://"+address {
+		t.Fatalf("connect to the registered foreground server: %v", err)
+	}
 	stop()
 	select {
 	case err = <-done:

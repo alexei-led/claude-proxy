@@ -218,7 +218,7 @@ Use this mode if you need the same managed client to survive a planned configura
 
 4. After `restart` returns broker information successfully, send the next request from the same client. If restart reports an active request, wait for that request to finish or cancel it in the client before trying again. The broker does not replay it. If restart refuses the edit, `status` still reports the serving snapshot. If the control connection fails during restart, check `status` before trying again.
 
-This command is only an in-process configuration reload. It holds the listener open and does not replace the binary, recover a crashed broker or resume an interrupted stream. To change the binary, local token or fixed address, exit all clients before stopping the broker and relaunch them with `run` after the change. If the broker dies or its ownership cannot be verified, do not send the retained token to that address from an old client. A listening port alone is not proof of ownership. `connect` does not register a process or verify broker ownership; use `run` for this procedure.
+This command is only an in-process configuration reload. It holds the listener open and does not replace the binary, recover a crashed broker or resume an interrupted stream. To change the binary, local token or fixed address, exit all clients before stopping the broker and relaunch them with `run` after the change. If the broker dies or its ownership cannot be verified, do not send the retained token to that address from an old client. A listening port alone is not proof of ownership. `connect` verifies ownership only when it starts a client. It does not protect a client that is already running.
 
 ### Manual server alternative
 
@@ -281,13 +281,14 @@ For automatic broker startup and reuse:
 claude-proxy run --config "$proxy_config" -- claude --model 'deepseek-flash[1m]'
 ```
 
-For an already running manual server instead:
+For an already running manual server, you can also use:
 
 ```sh
 claude-proxy connect --config "$proxy_config" -- claude --model 'deepseek-flash[1m]'
 ```
 
-`connect` reads the selected configuration and local token, not provider key files.
+`connect` sends the local token only to a server registered for the same configuration, credentials, executable and `listen` address.
+It rejects any other listener. Start the server with the same installed binary.
 It checks the local catalog without sending OAuth or contacting upstreams.
 It sets the URL, local header and `CLAUDE_ROUTER_PROVIDER` from the proxy configuration only for the child. The default is `model-proxy`; see [router profile selection](configuration.md#router-profile-selection) to choose another profile.
 It replaces its process with the explicit command, preserving terminal signals and exit status.
