@@ -249,7 +249,7 @@ claude-proxy --config "$proxy_config" --check
 claude-proxy run --config "$proxy_config" -- claude --model gpt-6.2-sol
 ```
 
-`--check` validates local configuration. To verify inference, ask GPT to read a file and summarize it. Check the app's activity in [ChatGPT usage settings](https://chatgpt.com/settings/usage). In the demo profile, select `/model claude-opus-5-5` for the next turn, then `/model gpt-6.2-sol` to switch back. The Claude route uses the subscription signed in to Claude Code.
+`--check` validates local configuration. To verify inference, ask GPT to read a file and summarize it. Check the app's activity in [ChatGPT usage settings](https://chatgpt.com/settings/usage). In the demo profile, select `/model claude-opus-5-6` for the next turn, then `/model gpt-6.2-sol` to switch back. The Claude route uses the subscription signed in to Claude Code.
 
 If your dotfiles provide **`ce mp`**, start a new `ce mp` session after applying the updated personal profile. For a deterministic first check, use the explicit launch above with automatic routing disabled. For automatic routing, add the same GPT ID to your `model-proxy-router.json` model catalog and select it in the desired route. Existing agents keep their current broker generation. [Router and proxy configuration](configuration.md#router-profile-selection)
 

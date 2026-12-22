@@ -70,6 +70,6 @@
       "upstream_model": "gpt-6.2-sol",
       "display_name": "Pi Work · GPT"
     },
-    "claude-opus-5-5": { "upstream": "anthropic", "display_name": "Opus via Claude subscription" }
+    "claude-opus-5-6": { "upstream": "anthropic", "display_name": "Opus via Claude subscription" }
   }
 }

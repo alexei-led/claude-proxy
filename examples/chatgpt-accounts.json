@@ -24,6 +24,6 @@
   "models": {
     "codex/gpt-6.2-sol": {"upstream": "codex", "upstream_model": "gpt-6.2-sol", "display_name": "Codex Personal · GPT"},
     "codex-work/gpt-6.2-sol": {"upstream": "codex-work", "upstream_model": "gpt-6.2-sol", "display_name": "Codex Work · GPT"},
-    "claude-opus-5-5": {"upstream": "anthropic", "display_name": "Opus via Claude subscription"}
+    "claude-opus-5-6": {"upstream": "anthropic", "display_name": "Opus via Claude subscription"}
   }
 }
