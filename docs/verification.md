@@ -57,7 +57,7 @@ Remaining implementation work belongs in the [plan](plans/implement-claude-proxy
 | External router source        | 1.17.1, commit `7e1274b` |
 
 The proxy uses third-party Go modules for sign-in and translation.
-At v0.7.1, `go.mod` requires these directly: `coreos/go-oidc`, `go-jose/go-jose`, `google/uuid`,
+At v0.8.0, `go.mod` requires these directly: `coreos/go-oidc`, `go-jose/go-jose`, `google/uuid`,
 `router-for-me/CLIProxyAPI`, `golang.org/x/oauth2` and `golang.org/x/sys`.
 The external router source was not edited by this work.
 Automated checks used fake providers and dummy credentials.
@@ -79,7 +79,7 @@ No service or automatic startup was installed.
 | Example configuration                        | Both profiles passed `--check` with temporary owner-only dummy files                   |
 | Mixed router schema                          | Existing router validator accepted the four-model profile                              |
 | Invalid router profile and missing arguments | The development validator rejected both                                                |
-| Module inventory                             | At v0.7.1, the binary links 27 third-party modules (`go list -deps`)                   |
+| Module inventory                             | At v0.8.0, the binary links 27 third-party modules (`go list -deps`)                   |
 | Workflow validation                          | actionlint and zizmor auditor checks passed during initial verification                |
 | Git hook validation                          | ShellCheck, shfmt and temporary-repository fixtures passed during initial verification |
 | Secret scan                                  | Gitleaks source scan passed with redacted output                                       |
@@ -290,6 +290,16 @@ A local smoke run used the built binary and a fake provider on loopback with dum
 
 - Before the fix, a route test with a fake upstream that compresses on request reproduced the gap: on an `oauth_passthrough` route a client `Accept-Encoding: gzip` produced a gzip response and a record without tokens. `Accept-Encoding: identity` produced the tokens.
 - After the fix, `TestOAuthUsageWhenClientAcceptsCompression` asserts that the client gets the uncompressed stream and the record carries input, cache read and cache write tokens. `TestOutboundAuth` asserts that no route forwards the client's `Accept-Encoding`. No provider call was made.
+
+## Codex errors for v0.8.0
+
+On 2026-12-22, with the user's approval, synthetic requests ran through `~/.codex` and `~/.codex-work` to `gpt-6-luna`.
+
+- Oversized request: 1.5 million repeated words on the personal login. The backend sent `response.created`, `response.in_progress` and `response.metadata`, then an `error` event with `context_length_exceeded`. v0.7.1 answered a stream with 200 and an `api_error` event, and a non-stream request with 502. A build of the release changes answered both with 400 `Prompt is too long`.
+- Start of a stream: in a normal reply, `response.output_item.added` came in the same millisecond as `response.created`. Holding the start adds no visible delay.
+- Translator 8.1.35: a conversation with thinking, a tool call, a tool result and a streamed follow-up completed on both logins.
+- Claude Code 2.1.355 against a local fake API: after the 400 it compacted the history, and the session continued. After the 502, and after an `error` event in a 200 stream, it did not compact. This was not repeated with a full-size conversation on the real backend.
+- Not tested: a rejected Codex credential on the real backend, and how long Codex stays silent during high-effort reasoning.
 
 ## Codex credential reuse
 
