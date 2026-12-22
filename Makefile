@@ -4,7 +4,7 @@ export GOTOOLCHAIN := local
 .PHONY: fmt fmt-check lint test race vet build check lint-version
 
 lint-version:
-	@golangci-lint version | grep -Eq 'version 2\.15\.0( |$$)' || { echo 'golangci-lint 2.15.0 required; no tools are installed by make' >&2; exit 1; }
+	@golangci-lint version | grep -Eq 'version 2\.16\.0( |$$)' || { echo 'golangci-lint 2.16.0 required; no tools are installed by make' >&2; exit 1; }
 
 fmt: lint-version
 	golangci-lint fmt ./...

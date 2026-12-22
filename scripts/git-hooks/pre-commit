@@ -49,8 +49,8 @@ trap 'rm -rf -- "$snapshot"' EXIT
 git checkout-index --all --prefix="$snapshot/"
 cd "$snapshot"
 export GOTOOLCHAIN=local
-golangci-lint version | grep -Eq 'version 2\.15\.0( |$)' || {
-	printf 'golangci-lint 2.15.0 required.\n' >&2
+grep -Eq 'version 2\.16\.0( |$)' <<<"$(golangci-lint version)" || {
+	printf 'golangci-lint 2.16.0 required.\n' >&2
 	exit 1
 }
 if [[ "$lint_config" == true ]]; then golangci-lint config verify; fi

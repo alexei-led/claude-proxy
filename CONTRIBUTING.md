@@ -3,7 +3,7 @@
 ## Requirements
 
 - Go 1.27.4 or later. The module requires Go 1.27.4.
-- golangci-lint 2.15.0, with a version-2 configuration.
+- golangci-lint 2.16.0, with a version-2 configuration.
 - Bash for the documented-command tests.
 - Node.js 22 or later for optional router-profile validation.
 
