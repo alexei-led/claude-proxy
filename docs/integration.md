@@ -380,6 +380,7 @@ CAUTION: Rollback cannot retract history already sent or provider charges alread
 | Symptom                            | Action                                                                                              |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------- |
 | Local 401                          | Make sure that the local key matches the profile and an OAuth route receives its Bearer value       |
+| `OpenAI rejected the Codex credential` | Sign in again with `codex login` for the `codex_home` of the profile, or with Pi. `/login` in Claude Code does not change this credential |
 | Local 403                          | Use the configured Host/port and remove browser-origin headers                                      |
 | Local 404                          | Use an exact configured native ID and an available path                                             |
 | Local 415                          | Use JSON and an uncompressed request body                                                           |

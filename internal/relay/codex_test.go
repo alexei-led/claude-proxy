@@ -1,11 +1,13 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -140,6 +142,58 @@ func TestCodexConfig(t *testing.T) {
 			t.Fatal("codex credential accepted on a native route")
 		}
 	})
+}
+
+func TestCodexHTTPErrors(t *testing.T) {
+	previous := codexEndpoint
+	codexEndpoint = codexTestEndpoint
+	t.Cleanup(func() { codexEndpoint = previous })
+	for _, tc := range []struct {
+		name, body, message, code string
+		upstream, status          int
+	}{
+		{"rejected credential", `{"error":{"message":"private detail","type":"invalid_request_error","code":"token_expired"}}`, codexSignInMessage, "token_expired", 401, 401},
+		{"context overflow", `{"error":{"message":"private detail","code":"context_length_exceeded"}}`, promptTooLongMessage, "context_length_exceeded", 413, 400},
+		{"unreadable body", `<html>private detail</html>`, planFailedMessage, "", 403, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := writeFixture(t, "auth.json", codexCLIStore(t, codexToken(t, time.Now().Add(time.Hour))), 0o600)
+			config, err := LoadConfig(codexConfig(t, `{"mode":"codex_oauth","credential_file":"`+file+`"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := newTestRelay(t, config)
+			var logs bytes.Buffer
+			server.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.upstream)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(fake.Close)
+			pool := x509.NewCertPool()
+			pool.AddCert(fake.Certificate())
+			server.transport.TLSClientConfig.RootCAs = pool
+			server.transport.TLSClientConfig.ServerName = testTLSServerName
+			server.transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, network, fake.Listener.Addr().String())
+			}
+			t.Cleanup(server.transport.CloseIdleConnections)
+			recorder := httptest.NewRecorder()
+			server.ServeHTTP(recorder, request(http.MethodPost, messagesPath, strings.Replace(planBody, testModel, "gpt", 1)))
+			body := recorder.Body.String()
+			if recorder.Code != tc.status || !strings.Contains(body, tc.message) || strings.Contains(body, "private detail") {
+				t.Fatalf("status=%d body=%s", recorder.Code, body)
+			}
+			records := jsonRecords(t, &logs, "request")
+			if len(records) != 1 || strings.Contains(logs.String(), "private detail") {
+				t.Fatalf("records=%v", records)
+			}
+			if code, _ := records[0]["failure_code"].(string); code != tc.code {
+				t.Fatalf("failure_code=%q, want %q", code, tc.code)
+			}
+		})
+	}
 }
 
 func TestCodexRoute(t *testing.T) {

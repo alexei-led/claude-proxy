@@ -28,8 +28,22 @@ import (
 // the entire translated stream as well as the largest single upstream event.
 const maxPlanStreamBytes = 2 * maxBodyBytes
 
+// maxPlanErrorBytes bounds the part of an HTTP error body read for its code.
+const maxPlanErrorBytes = 64 << 10
+
+const (
+	// Claude Code compacts the conversation when an error has this text.
+	promptTooLongMessage = "Prompt is too long"
+	planFailedMessage    = "ChatGPT plan request failed."
+	codexSignInMessage   = "OpenAI rejected the Codex credential. Sign in again with codex login or pi. Claude Code /login does not fix this."
+	planSignInMessage    = "OpenAI rejected the ChatGPT plan credential. Run claude-proxy codex-login. Claude Code /login does not fix this."
+)
+
 const (
 	planCreated    = "response.created"
+	planQueued     = "response.queued"
+	planInProgress = "response.in_progress"
+	planMetadata   = "response.metadata"
 	planCompleted  = "response.completed"
 	planIncomplete = "response.incomplete"
 )
@@ -231,15 +245,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if resp.StatusCode != http.StatusOK {
-		w.failureOrigin, w.failureCause = failureProvider, "http_status"
-		status := resp.StatusCode
-		if status < 400 || status > 599 {
-			status = http.StatusBadGateway
-		}
-		if _, ok := retryAfter(resp.Header, time.Now()); ok {
-			w.Header().Set("Retry-After", resp.Header.Get("Retry-After"))
-		}
-		planError(w, status)
+		writePlanHTTPFailure(w, resp, codex != nil)
 		return
 	}
 	contentType := resp.Header.Get("Content-Type")
@@ -293,7 +299,7 @@ func planErrorBodyText(status int, message string) []byte {
 		kind = apiError
 	}
 	if message == "" {
-		message = "ChatGPT plan request failed."
+		message = planFailedMessage
 		if status == http.StatusServiceUnavailable {
 			message = "ChatGPT plan service is temporarily unavailable."
 		}
@@ -405,6 +411,9 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 	history := planStreamHistory{prefix: prefix, alias: w.planAlias}
 	var data bytes.Buffer
 	var created string
+	// OpenAI can reject a request after response.created. Hold the first chunks
+	// until the model produces output, so that a rejection keeps its HTTP status.
+	var held []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -443,18 +452,21 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 			}
 			chunks := builtin.Registry().TranslateStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, append([]byte("data: "), event...), &state)
 			for _, chunk := range chunks {
-				if len(chunk) == 0 {
-					continue
+				if len(chunk) > 0 {
+					held = append(held, history.mark(chunk, w)...)
 				}
+			}
+			if len(held) > 0 && !planPreamble(h.Type) {
 				if w.status == 0 {
 					w.Header().Set("Content-Type", "text/event-stream")
 				}
-				if _, err = w.Write(history.mark(chunk, w)); err != nil {
+				if _, err = w.Write(held); err != nil {
 					return err
 				}
 				if err = w.FlushError(); err != nil {
 					return err
 				}
+				held = held[:0]
 			}
 		} else if done {
 			out := builtin.Registry().TranslateNonStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, event, &state)
@@ -471,39 +483,98 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 	}
 }
 
-func writePlanFailure(w *responseSummary, event []byte) error {
+// planPreamble reports whether an event comes before any model output.
+func planPreamble(kind string) bool {
+	switch kind {
+	case planCreated, planQueued, planInProgress, planMetadata:
+		return true
+	}
+	return false
+}
+
+type planFailure struct {
+	code    string // bounded label, safe to log
+	status  int
+	message string
+	known   bool // the code decides the status and message
+}
+
+// parsePlanFailure reads the error code of a failure event or HTTP error body.
+// Provider messages can contain request details, so they are never returned.
+func parsePlanFailure(raw []byte) planFailure {
 	type detail struct {
 		Code string `json:"code"`
+		Type string `json:"type"`
 	}
-	var failure struct {
+	var body struct {
 		Code     string `json:"code"`
 		Error    detail `json:"error"`
 		Response struct {
 			Error detail `json:"error"`
 		} `json:"response"`
 	}
-	if err := json.Unmarshal(event, &failure); err != nil {
-		return err
+	failure := planFailure{status: http.StatusBadGateway}
+	if json.Unmarshal(raw, &body) != nil {
+		return failure
 	}
-	status := http.StatusBadGateway
-	w.failureOrigin, w.failureCause = failureProvider, "unknown_code"
-	for _, code := range []string{failure.Code, failure.Error.Code, failure.Response.Error.Code} {
-		switch code {
-		case "rate_limit_exceeded", "subscription_sharing_usage_limit_exceeded", "usage_limit_reached":
-			status = http.StatusTooManyRequests
-			w.failureCause = code
-		case "invalid_prompt", "invalid_request_error":
-			status = http.StatusBadRequest
-			w.failureCause = code
+	for _, code := range []string{body.Code, body.Error.Code, body.Response.Error.Code, body.Error.Type, body.Response.Error.Type} {
+		label := tokenLabel(code)
+		if failure.code == "" {
+			failure.code = label
 		}
+		switch label {
+		case "context_length_exceeded":
+			failure.status, failure.message = http.StatusBadRequest, promptTooLongMessage
+		case "rate_limit_exceeded", "subscription_sharing_usage_limit_exceeded", "usage_limit_reached", "insufficient_quota":
+			failure.status = http.StatusTooManyRequests
+		case "invalid_prompt", "invalid_request_error":
+			failure.status = http.StatusBadRequest
+		default:
+			continue
+		}
+		failure.known = true
+		return failure
+	}
+	return failure
+}
+
+func writePlanHTTPFailure(w *responseSummary, resp *http.Response, codex bool) {
+	w.failureOrigin, w.failureCause = failureProvider, "http_status"
+	status := resp.StatusCode
+	if status < 400 || status > 599 {
+		status = http.StatusBadGateway
+	}
+	if _, ok := retryAfter(resp.Header, time.Now()); ok {
+		w.Header().Set("Retry-After", resp.Header.Get("Retry-After"))
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxPlanErrorBytes))
+	failure := parsePlanFailure(body)
+	w.failureCode = failure.code
+	message := failure.message
+	switch {
+	case message != "":
+		status = failure.status
+	case status == http.StatusUnauthorized && codex:
+		message = codexSignInMessage
+	case status == http.StatusUnauthorized:
+		message = planSignInMessage
+	}
+	planErrorText(w, status, message)
+}
+
+func writePlanFailure(w *responseSummary, event []byte) error {
+	failure := parsePlanFailure(event)
+	w.failureOrigin, w.failureCause, w.failureCode = failureProvider, "unknown_code", failure.code
+	if failure.known {
+		w.failureCause = failure.code
 	}
 	if w.status == 0 {
-		planError(w, status)
+		planErrorText(w, failure.status, failure.message)
 		return nil
 	}
 	// The HTTP response already started. Surface one terminal Anthropic error
 	// event, retaining the upstream failure classification in the usage tap.
-	if _, err := fmt.Fprintf(w, "event: error\ndata: %s\n\n", planErrorBody(status)); err != nil {
+	if _, err := fmt.Fprintf(w, "event: error\ndata: %s\n\n", planErrorBodyText(failure.status, failure.message)); err != nil {
 		return err
 	}
 	return w.FlushError()

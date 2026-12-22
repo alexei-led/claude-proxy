@@ -14,6 +14,7 @@ type responseSummary struct {
 	relayID           string
 	failureOrigin     string
 	failureCause      string
+	failureCode       string // error code reported by the ChatGPT backend
 	status            int
 	bytes             int
 	requestBytes      int
