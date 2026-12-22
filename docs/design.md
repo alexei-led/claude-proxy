@@ -188,4 +188,4 @@ A private same-user control socket owns process registrations for both manual an
 
 Idle shutdown checks registrations and forwarding under synchronized admission. A new session resets the timer. Draining rejects new forwarding while existing work is never treated as idle. A new binary or configuration/credential snapshot starts a separate generation on another loopback port; old sessions are not moved.
 
-Broker startup uses a short-lived starter so the OS reaps detached brokers rather than leaving unwaited children attached to Claude. Runtime directory and files are private and owner-validated. Only a startup-lock holder removes stale sockets, preventing a retiring broker from unlinking its replacement.
+Broker startup uses a short-lived starter so the OS reaps detached brokers rather than leaving unwaited children attached to Claude. A failed start reports the starter's sanitized cause to the client. Runtime directory and files are private and owner-validated. Only a startup-lock holder removes stale sockets, preventing a retiring broker from unlinking its replacement.
