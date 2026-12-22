@@ -328,6 +328,7 @@ There is no limit on the total length of a generation or stream.
 The relay aborts an upstream response that sends no bytes for 10 minutes. Each received byte restarts the wait. The request log shows `failure_cause` `idle_timeout`.
 A client that stops reading is disconnected after one write stays blocked for 10 minutes.
 Both free the forwarding slot. These two limits are fixed.
+A ChatGPT plan request that goes silent before any output gets a 504.
 Catalog requests do not use generation slots.
 A disconnected client cancels its upstream request.
 
