@@ -331,12 +331,12 @@ A disconnected client cancels its upstream request.
 
 Logs record lifecycle events, one record per request that deserves attention, and a periodic traffic summary. The level of a request record depends on how the request ended:
 
-| Level   | Records                                                                               |
-| ------- | ------------------------------------------------------------------------------------- |
-| `warn`  | Any failure: local rejection, capacity 429, provider error, timeout, broken stream    |
-| `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups |
-| `debug` | Detailed successful generation records |
-| `trace` | Successful catalog requests and token counts without retries |
+| Level   | Records                                                                                                                                                                                                      |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `warn`  | Any failure except the expected rejections under `trace`: local rejection, capacity 429, provider error, timeout, broken stream                                                                              |
+| `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups                                                                                                                 |
+| `debug` | Detailed successful generation records                                                                                                                                                                       |
+| `trace` | Successful catalog requests and token counts without retries, and expected rejections: token counts for a model without a counting URL (404), and `HEAD` probes of unknown paths without the local key (401) |
 
 A setting shows its level and everything above it. The defaults are `debug` in a foreground terminal and `info` in a managed broker; `runtime.log_level` overrides both.
 

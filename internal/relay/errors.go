@@ -30,6 +30,7 @@ type responseSummary struct {
 	requestID         string
 	headerModel       string       // reported only by the final upstream x-valar-served-model header
 	writeFailed       bool         // writing to the client failed: the client left
+	expected          bool         // a rejection a healthy client causes; logged at TRACE
 	usage             *usageTap    // only for forwarded Messages requests
 	cacheProbe        *cacheProbe  // only with cache diagnostics on a Codex route
 	returnMark        *pendingMark // main-chain Messages requests with a session ID
