@@ -70,7 +70,10 @@ func sendEvent(w http.ResponseWriter, data string) error {
 	return http.NewResponseController(w).Flush()
 }
 
-const idleCreated = `{"type":"response.created","response":{"id":"r1","model":"exact-model"}}`
+const (
+	idleCreated = `{"type":"response.created","response":{"id":"r1","model":"exact-model"}}`
+	idleOutput  = `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"call","name":"Read","arguments":""}}`
+)
 
 var idleStreamBody = strings.Replace(planBody, "{", `{"stream":true,`, 1)
 
@@ -83,7 +86,7 @@ func TestStreamIdleTimeout(t *testing.T) {
 		status int
 	}{
 		{"native messages", false, []string{`{}`}, http.StatusOK},
-		{"plan mid-stream", true, []string{idleCreated}, http.StatusOK},
+		{"plan mid-stream", true, []string{idleCreated, idleOutput}, http.StatusOK},
 		{"plan before first event", true, nil, http.StatusGatewayTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
