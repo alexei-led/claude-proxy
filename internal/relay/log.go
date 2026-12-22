@@ -145,6 +145,7 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	attrs = append(attrs, slog.Int("request_bytes", w.requestBytes), slog.Int("response_bytes", w.bytes))
 	add("failure_origin", w.failureOrigin)
 	add("failure_cause", w.failureCause)
+	add("failure_code", w.failureCode)
 	add("model", w.model)
 	add("upstream", w.upstream)
 	if w.forwarded {

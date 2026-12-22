@@ -284,6 +284,8 @@ The relay does not forward the client's `Accept-Encoding`, so providers send unc
 An upstream 3xx, 4xx or 5xx response remains an upstream response.
 A broken stream ends without a synthetic completion or replay.
 
+On ChatGPT plan routes, the relay maps the error codes of the backend. `context_length_exceeded` becomes status 400 with the text `Prompt is too long`, so Claude Code can compact the conversation. Quota codes become 429. The relay holds the start of a stream until the model produces output, so an earlier error keeps its HTTP status. After output, the error is a streamed `error` event.
+
 ### Local errors
 
 Handler errors use the Anthropic-style `type: error` envelope.
@@ -349,6 +351,7 @@ Each record has the profile, relay request ID, method, path kind (`messages`, `c
 | `outcome`                                                                  | `ok`, `rejected`, `busy`, `upstream_error`, `upstream_unreachable`, `timeout`, `upstream_broken`, `client_closed`, `credential_error` or `internal_error` |
 | `relay_request_id` | Local ID in the `X-Relay-Request-Id` response header. Each client retry gets a new ID. The relay does not send it upstream. |
 | `failure_origin`, `failure_cause` | Bounded failure source and cause. These fields do not contain raw errors or provider messages. |
+| `failure_code` | Error code from the ChatGPT backend, such as `context_length_exceeded`. Only short lowercase labels are recorded. |
 | `model`, `upstream`                                                        | Requested model and configured upstream of a recognized route                                                       |
 | `forwarded_model`                                                          | Safe, untruncated native model ID handed to the upstream proxy, when representable                                  |
 | `body_reported_model`                                                      | Model reported in a Messages JSON body or SSE `message_start.message.model`                                         |

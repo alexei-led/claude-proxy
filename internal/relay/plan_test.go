@@ -208,24 +208,45 @@ func TestPlanInterruptedStream(t *testing.T) {
 	}
 }
 
-func TestPlanQuotaErrorBeforeAndAfterFirstEvent(t *testing.T) {
-	const failure = "data: " + `{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private detail"}}}` + "\n\n"
-	for _, begun := range []bool{false, true} {
-		src := failure
-		if begun {
-			src = "data: " + `{"type":"response.created","response":{"id":"r1"}}` + "\n\n" + src
-		}
-		recorder := httptest.NewRecorder()
-		w := &responseSummary{ResponseWriter: recorder}
-		if err := writePlanEvents(t.Context(), w, strings.NewReader(src), testModel, []byte(planBody), nil, true, planScopedPrefix+"one:"); err != nil {
-			t.Fatal(err)
-		}
-		if begun && (w.status != 200 || !strings.Contains(recorder.Body.String(), "event: error")) || !begun && w.status != 429 {
-			t.Errorf("unexpected failure: %d %s", w.status, recorder.Body.String())
-		}
-		if strings.Contains(recorder.Body.String(), "private detail") || !strings.Contains(recorder.Body.String(), "rate_limit_error") {
-			t.Fatal("quota error missing or unredacted")
-		}
+func TestPlanFailureBeforeAndAfterOutput(t *testing.T) {
+	const (
+		preamble = "data: " + `{"type":"response.created","response":{"id":"r1"}}` + "\n\n" +
+			"data: " + `{"type":"response.in_progress","response":{"id":"r1"}}` + "\n\n" +
+			"data: " + `{"type":"response.metadata"}` + "\n\n"
+		output = preamble + "data: " + `{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m1","role":"assistant","content":[]}}` + "\n\n"
+	)
+	for _, tc := range []struct {
+		name, event, kind, message, code string
+		status                           int
+	}{
+		{"quota", `{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private detail"}}}`, "rate_limit_error", planFailedMessage, "subscription_sharing_usage_limit_exceeded", 429},
+		{"context", `{"type":"error","sequence_number":3,"error":{"message":"private detail","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}}`, "invalid_request_error", "Prompt is too long", "context_length_exceeded", 400},
+		{"unmapped code", `{"type":"error","error":{"message":"private detail","type":"server_error","code":"server_is_overloaded"}}`, "api_error", planFailedMessage, "server_is_overloaded", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, run := range []struct {
+				prefix string
+				stream bool
+				status int
+			}{{"", true, tc.status}, {preamble, true, tc.status}, {preamble, false, tc.status}, {output, true, 200}} {
+				recorder := httptest.NewRecorder()
+				w := &responseSummary{ResponseWriter: recorder}
+				src := strings.NewReader(run.prefix + "data: " + tc.event + "\n\n")
+				if err := writePlanEvents(t.Context(), w, src, testModel, []byte(planBody), nil, run.stream, planScopedPrefix+"one:"); err != nil {
+					t.Fatal(err)
+				}
+				body := recorder.Body.String()
+				if w.status != run.status || strings.Contains(body, "event: error") != (run.status == 200) {
+					t.Errorf("status=%d, want %d: %s", w.status, run.status, body)
+				}
+				if strings.Contains(body, "private detail") || !strings.Contains(body, tc.kind) || !strings.Contains(body, tc.message) {
+					t.Errorf("wrong or unredacted error: %s", body)
+				}
+				if w.failureCode != tc.code {
+					t.Errorf("logged code %q, want %q", w.failureCode, tc.code)
+				}
+			}
+		})
 	}
 }
 
