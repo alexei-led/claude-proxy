@@ -322,10 +322,15 @@ Most limits are implementation constants. Forwarding concurrency is configurable
 | Body read                     | 30 seconds                                                           |
 | Dial / TLS handshake          | 10 seconds each                                                      |
 | Upstream response-header wait | Default 180 seconds; configurable 1s–10m, per try                    |
+| Upstream body silence         | 10 minutes without a byte                                            |
+| One blocked client write      | 10 minutes                                                           |
 | Graceful shutdown             | 30 seconds, then active connections close                            |
 
-There is no whole-generation or stream-idle timeout.
-A stalled authenticated stream can hold a slot until cancellation or shutdown.
+There is no limit on the total length of a generation or stream.
+The relay aborts an upstream response that sends no bytes for 10 minutes. Each received byte restarts the wait. The request log shows `failure_cause` `idle_timeout`.
+A client that stops reading is disconnected after one write stays blocked for 10 minutes.
+Both free the forwarding slot. These two limits are fixed.
+A ChatGPT plan request that goes silent before any output gets a 504.
 Catalog requests do not use generation slots.
 A disconnected client cancels its upstream request.
 

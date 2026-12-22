@@ -231,7 +231,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	}
 	w.forwarded = true
 	w.usage = &usageTap{}
-	resp, err := s.transport.RoundTrip(req)
+	resp, err := idleTransport{s}.RoundTrip(req)
 	if err != nil {
 		if r.Context().Err() == nil {
 			w.failureOrigin, w.failureCause = failureTransport, transportCause(err)
@@ -259,7 +259,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	}
 	// The ChatGPT Codex backend streams SSE without a Content-Type header.
 	if err = writePlanEvents(r.Context(), w, resp.Body, id, body, converted, args.Stream, prefix); err != nil {
-		if r.Context().Err() == nil {
+		if r.Context().Err() == nil && !errors.Is(err, errIdleTimeout) {
 			w.failureOrigin, w.failureCause = failureProvider, "invalid_stream"
 		}
 		if w.status == 0 {
