@@ -6,13 +6,13 @@ require (
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/google/uuid v1.6.0
-	github.com/router-for-me/CLIProxyAPI/v8 v8.1.8
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.35
 	golang.org/x/oauth2 v0.36.0
 	golang.org/x/sys v0.50.0
 )
 
 require (
-	github.com/MoeForge/moego v0.1.0-alpha.5 // indirect
+	github.com/MoeForge/moego v0.1.0-alpha.6 // indirect
 	github.com/bytedance/sonic v1.11.6 // indirect
 	github.com/bytedance/sonic/loader v0.1.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
