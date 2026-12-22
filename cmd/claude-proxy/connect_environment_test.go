@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/alexei-led/claude-proxy/internal/relay"
 )
@@ -181,15 +183,24 @@ func TestConnectExecPreservesProcessAndExit(t *testing.T) {
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"data":[{"id":"native"}],"has_more":false}`)
-	}))
-	defer server.Close()
+	runtimeDir, err := os.MkdirTemp("/tmp", "cp-exec-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+	reserved, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := reserved.Addr().String()
+	if err := reserved.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "access"), []byte(testLocalKey), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "config.json")
-	config := fmt.Sprintf(`{"version":1,"profile":"work","listen":%q,"access_token_file":"access","upstreams":{"native":{"messages_url":"https://example.invalid/v1/messages","auth":{"mode":"oauth_passthrough"}}},"models":{"native":{"upstream":"native"}}}`, strings.TrimPrefix(server.URL, "http://"))
+	config := fmt.Sprintf(`{"version":1,"profile":"work","listen":%q,"access_token_file":"access","upstreams":{"native":{"messages_url":"https://example.invalid/v1/messages","auth":{"mode":"oauth_passthrough"}}},"models":{"native":{"upstream":"native"}}}`, address)
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -203,9 +214,30 @@ func TestConnectExecPreservesProcessAndExit(t *testing.T) {
 	if err := os.Chmod(child, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	environment := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_RUNTIME_DIR=" + runtimeDir, "CLAUDE_CONFIG_DIR=" + dir + "/work"}
+	// #nosec G204 -- Serve only the fixture configuration with the test-built binary.
+	server := exec.CommandContext(t.Context(), binary, configFlag, path)
+	server.Env = environment
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Process.Kill(); _ = server.Wait() })
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		// #nosec G204 -- Query only this test's private registry.
+		status := exec.CommandContext(t.Context(), binary, "status", configFlag, path)
+		status.Env = environment
+		if status.Run() == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("foreground server did not register")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	// #nosec G204 -- Execute only the binary and dummy client built in this test.
 	command := exec.CommandContext(t.Context(), binary, "connect", configFlag, path, "--", child, capture)
-	command.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "CLAUDE_CONFIG_DIR=" + dir + "/work"}
+	command.Env = environment
 	output, err := command.CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 37 {

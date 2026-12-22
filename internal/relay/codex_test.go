@@ -129,9 +129,6 @@ func TestCodexConfig(t *testing.T) {
 			if _, err := LoadConfig(path); err == nil {
 				t.Error("server accepted an invalid service tier")
 			}
-			if _, err := LoadClientConfig(path); err == nil {
-				t.Error("client accepted an invalid service tier")
-			}
 		})
 	}
 	t.Run("native route rejects codex fields", func(t *testing.T) {

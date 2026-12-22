@@ -34,7 +34,7 @@ By default, the managed broker binds a free loopback port. New configuration, se
 macOS tracks process exits with kqueue. Linux records the process birth identity and checks exit/zombie state. Unknown liveness prevents idle shutdown. Detached descendants must register through their own launcher; scanning unrelated processes is not supported.
 
 `connect` is an optional process-local client helper. It does not start a listener.
-It reads the configuration and local token without opening upstream key files, checks the complete local catalog, and replaces its process with the supplied command.
+It loads the configuration and its referenced credentials, as `run` does, and requires a registered server with the same snapshot, executable and `listen` address. It rejects any other listener before it sends the local token. It then registers its process, checks the complete local catalog, and replaces its process with the supplied command. The registration counts as a session, so `stop` refuses while that client runs.
 The child receives `ANTHROPIC_BASE_URL`, the separate access header and `CLAUDE_ROUTER_PROVIDER` set to the configuration's `router_provider` (`model-proxy` unless it names another). That name selects `<name>-router.json` in the child's Claude Code profile directory, except `anthropic` selects `router.json`. Two configurations over one account can run different router profiles.
 The parent environment and saved OAuth remain unchanged. Resolve conflicting client settings and policies before use.
 See [client setup](integration.md#6-start-the-opted-in-session) for constraints and the manual alternative.
@@ -402,7 +402,7 @@ The relay compares with the earlier request that this one extends in full, else 
 Each server counts requests per path, model and upstream from its start: outcomes, retries, tokens, and the 50th and 95th percentiles of time to first byte and of forwarded-request duration. Percentiles are upper bounds of fixed buckets from 100 ms to 5 minutes. Stats retain configured route labels only. Provider-reported model identities appear in request records, not aggregate keys or token totals.
 
 - `status` returns the counts since start or the last successful fixed-endpoint restart in its `stats` field. It also returns current `registered_clients`, `active_requests` and `tracking_uncertain` values. Traffic summaries include these current values too.
-- Registered clients are processes launched through `claude-proxy run`, including clients of a foreground server. They may be waiting for input or tools. Direct, manually configured clients are not registered; the display marks that limit. Active requests include direct clients and live streams, not idle HTTP connections. A `tracking_uncertain` value of `true` means at least one registered process could not be verified.
+- Registered clients are processes launched through `claude-proxy run` or `connect`, including clients of a foreground server. They may be waiting for input or tools. Direct, manually configured clients are not registered; the display marks that limit. Active requests include direct clients and live streams, not idle HTTP connections. A `tracking_uncertain` value of `true` means at least one registered process could not be verified.
 - Every 5 minutes, and once at shutdown, the log gets one `info` summary per route that had traffic in that period. Intervals without new traffic emit no summary. Catalog reads are left out. An idle live view does not redisplay these historical summaries; its current counts remain visible.
 
 ### Content limits
