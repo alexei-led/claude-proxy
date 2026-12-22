@@ -38,6 +38,9 @@ func (watch *processWatch) alive() (bool, error) {
 	}
 	events := make([]syscall.Kevent_t, 1)
 	count, err := syscall.Kevent(watch.queue, nil, events, &syscall.Timespec{})
+	for errors.Is(err, syscall.EINTR) {
+		count, err = syscall.Kevent(watch.queue, nil, events, &syscall.Timespec{})
+	}
 	if err != nil {
 		return true, err
 	}
