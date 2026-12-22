@@ -166,43 +166,51 @@ func TestLoginAndPlanPermission(t *testing.T) {
 }
 
 func TestRefreshAdmissionFailurePreservesGrant(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "account")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := withRegistration(t.Context(), dir, true, func(f *os.File, s *registration) error {
-		s.Client = testClientID
-		s.Subject = testSubject
-		s.Access = "valid"
-		s.Refresh = testGrant
-		s.Expires = time.Now().Add(30 * time.Second)
-		return save(f, s)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var calls int
-	fakeIdentityService(t, func(*http.Request) (*http.Response, error) {
-		calls++
-		return &http.Response{StatusCode: http.StatusTooManyRequests, Body: http.NoBody}, nil
-	})
-	for range 3 {
-		value, err := Access(t.Context(), dir)
-		if err != nil || value.Token != "valid" {
-			t.Fatalf("unexpired access during throttle: %v", err)
-		}
-	}
-	if calls != 1 {
-		t.Fatalf("throttle sent %d requests", calls)
-	}
-	if err := withRegistration(t.Context(), dir, false, func(_ *os.File, s *registration) error {
-		if s.Refresh != testGrant {
-			t.Error("lost grant on throttle")
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	for _, status := range []int{
+		http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "account")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := withRegistration(t.Context(), dir, true, func(f *os.File, s *registration) error {
+				s.Client = testClientID
+				s.Subject = testSubject
+				s.Access = "valid"
+				s.Refresh = testGrant
+				s.Expires = time.Now().Add(30 * time.Second)
+				return save(f, s)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var calls int
+			fakeIdentityService(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+			})
+			for range 3 {
+				value, err := Access(t.Context(), dir)
+				if err != nil || value.Token != "valid" {
+					t.Fatalf("unexpired access during outage: %v", err)
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("outage sent %d requests", calls)
+			}
+			if err := withRegistration(t.Context(), dir, false, func(_ *os.File, s *registration) error {
+				if s.Refresh != testGrant {
+					t.Error("lost grant on a temporary status")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
+
 func TestRefreshAmbiguousFailureDoesNotReplay(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "account")
 	if err := os.Mkdir(dir, 0700); err != nil {
