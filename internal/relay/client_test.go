@@ -7,38 +7,6 @@ import (
 	"testing"
 )
 
-func TestClientConfig(t *testing.T) {
-	path := configFixture(t, func(body string) string {
-		return strings.ReplaceAll(body, oauthFragment, `"mode":"bearer","key_file":"missing-provider-key"`)
-	})
-	client, err := LoadClientConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if client.BaseURL != "http://"+testHost || client.LocalKey != "dummy-personal-access" || len(client.Models) != 1 || client.Models[0] != testModel {
-		t.Fatal("unexpected connection")
-	}
-	if client.RouterProvider != DefaultRouterProvider {
-		t.Fatalf("router provider = %q", client.RouterProvider)
-	}
-	if _, err := LoadConfig(path); err == nil {
-		t.Fatal("server should require its own provider key")
-	}
-}
-
-func TestClientConfigKeepsTheConfiguredRouterProvider(t *testing.T) {
-	path := configFixture(t, func(body string) string {
-		return strings.Replace(body, versionFragment, `"router_provider":"model-proxy-glm",`+versionFragment, 1)
-	})
-	client, err := LoadClientConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if client.RouterProvider != testRouterProvider {
-		t.Fatalf("loaded provider = %q", client.RouterProvider)
-	}
-}
-
 func TestClientAtCarriesTheRouterProvider(t *testing.T) {
 	path := configFixture(t, func(body string) string {
 		return strings.Replace(body, versionFragment, `"router_provider":"model-proxy-glm",`+versionFragment, 1)
@@ -60,7 +28,7 @@ func TestClientConfigValidation(t *testing.T) {
 		func(s string) string { return strings.ReplaceAll(s, versionFragment, `"version":2`) },
 		func(s string) string { return strings.ReplaceAll(s, versionFragment, `"version":1,"version":1`) },
 	} {
-		if _, err := LoadClientConfig(configFixture(t, edit)); err == nil {
+		if _, err := LoadConfig(configFixture(t, edit)); err == nil {
 			t.Fatal("invalid connection accepted")
 		}
 	}
@@ -81,13 +49,13 @@ func TestClientConfigRequiresPrivateLocalToken(t *testing.T) {
 		end := strings.Index(s[start:], `"`) + start
 		return s[:start] + token + s[end:]
 	})
-	if _, err := LoadClientConfig(path); err == nil {
+	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("public local token accepted")
 	}
 	if err := os.Chmod(token, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadClientConfig(path); err != nil {
+	if _, err := LoadConfig(path); err != nil {
 		t.Fatal(err)
 	}
 }

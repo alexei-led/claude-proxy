@@ -154,6 +154,22 @@ func (m *returnMarks) apply(body []byte, pending *pendingMark) []byte {
 		return body
 	}
 	pending.added = true
+	// Remember the breakpoints as sent: the next return falls back to these,
+	// and only they have cache entries.
+	if drop >= 0 {
+		removed := prompt.points[drop]
+		pending.points = slices.DeleteFunc(pending.points, func(point markPoint) bool {
+			return point.message == removed.message && point.block == removed.block
+		})
+	}
+	later := slices.IndexFunc(pending.points, func(point markPoint) bool {
+		return point.message > add.message || point.message == add.message && point.block > add.block
+	})
+	if later < 0 {
+		later = len(pending.points)
+	}
+	pending.points = slices.Insert(pending.points, later,
+		markPoint{message: add.message, block: add.block, prefix: target.prefix, ttl: add.ttl, at: now})
 	return edited
 }
 

@@ -124,6 +124,8 @@ func TestClaudeManagedPreferences(t *testing.T) {
 }
 
 func TestConnectClaudeManagedPreferencesBeforeCatalog(t *testing.T) {
+	// A check that passes the preflight stops at the runtime guard, before the catalog.
+	t.Setenv("XDG_RUNTIME_DIR", "not-absolute")
 	var catalogCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		catalogCalls.Add(1)
@@ -144,7 +146,7 @@ func TestConnectClaudeManagedPreferencesBeforeCatalog(t *testing.T) {
 	matching := fmt.Sprintf(`{"env":{"ANTHROPIC_BASE_URL":%q}}`, server.URL)
 	preflight = fixtureClaudeLaunchPreflight(t, server.URL, matching)
 	environment, command, err = prepareConnect(t.Context(), args, nil, preflight)
-	if err != nil || environmentMap(environment)[baseURLEnv] != server.URL || !slices.Equal(command, []string{testClientName}) || catalogCalls.Load() != 1 {
+	if err == nil || errors.Is(err, errManagedClaudeOverride) || environment != nil || command != nil || catalogCalls.Load() != 0 {
 		t.Fatalf("matching URL: error = %v, catalog calls = %d, launch prepared = %v", err, catalogCalls.Load(), command != nil)
 	}
 }

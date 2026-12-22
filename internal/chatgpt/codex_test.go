@@ -1032,16 +1032,13 @@ func TestCodexPersistRepairsAfterOwnerSwitch(t *testing.T) {
 }
 
 func TestCodexPersistRepairsAfterFallbackExpiry(t *testing.T) {
-	previous := codexPersistRetry
-	codexPersistRetry = time.Millisecond
-	t.Cleanup(func() { codexPersistRetry = previous })
 	directory := t.TempDir()
 	path := filepath.Join(directory, "auth.json")
 	selection := piSelection
 	piStore(t, path, codexJWT(t, codexTestAccount, time.Now().Add(time.Minute)), time.Now().Add(time.Minute))
 	var calls atomic.Int32
 	first := true
-	respond := tokenResponseBody(t, codexTestAccount, time.Second) //nolint:bodyclose // The code under test closes the response.
+	respond := tokenResponseBody(t, codexTestAccount, time.Hour) //nolint:bodyclose // The code under test closes the response.
 	fakeCodexTokenService(t, func(request *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		if first {
@@ -1069,7 +1066,8 @@ func TestCodexPersistRepairsAfterFallbackExpiry(t *testing.T) {
 	if err = os.RemoveAll(path + ".lock"); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(1200 * time.Millisecond)
+	// Expire the in-memory grant inside its write-back cooldown.
+	source.fallback.expires = time.Now().Add(-time.Second)
 	if _, err = source.Access(t.Context()); err != nil {
 		t.Fatal(err)
 	}

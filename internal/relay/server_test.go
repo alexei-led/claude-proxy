@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -51,12 +52,21 @@ func request(method, path, body string) *http.Request {
 }
 
 func TestHTTPBoundary(t *testing.T) {
-	server := newTestRelay(t, testConfig(t))
+	var logs bytes.Buffer
+	server := NewServer(testConfig(t), slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: LevelTrace, ReplaceAttr: NameLevel})))
+	t.Cleanup(server.transport.CloseIdleConnections)
+	// Rejections a healthy client causes all the time; every other one warns.
+	expected := map[string]bool{"connectivity probe": true, "no counting": true}
 	cases := []struct {
 		name, method, path, body string
 		edit                     func(*http.Request)
 		status                   int
 	}{
+		{"connectivity probe", http.MethodHead, "/", "", func(r *http.Request) { r.Header.Del(localKeyHeader) }, 401},
+		{"probe with wrong key", http.MethodHead, "/", "", func(r *http.Request) { r.Header.Set(localKeyHeader, "dummy-work-access") }, 401},
+		{"HEAD on a known path without key", http.MethodHead, messagesPath, "", func(r *http.Request) { r.Header.Del(localKeyHeader) }, 401},
+		{"wrong key on messages", http.MethodPost, messagesPath, testBody, func(r *http.Request) { r.Header.Set(localKeyHeader, "dummy-work-access") }, 401},
+		{"unknown model counting", http.MethodPost, countTokensPath, `{"model":"unknown"}`, nil, 404},
 		{"missing key", http.MethodGet, modelsPath, "", func(r *http.Request) { r.Header.Del(localKeyHeader) }, 401},
 		{"wrong key", http.MethodGet, modelsPath, "", func(r *http.Request) { r.Header.Set(localKeyHeader, "dummy-work-access") }, 401},
 		{"duplicate key", http.MethodGet, modelsPath, "", func(r *http.Request) { r.Header.Add(localKeyHeader, testToken) }, 401},
@@ -101,9 +111,17 @@ func TestHTTPBoundary(t *testing.T) {
 				tc.edit(req)
 			}
 			out := httptest.NewRecorder()
+			logs.Reset()
 			server.ServeHTTP(out, req)
 			if out.Code != tc.status {
 				t.Fatalf("status=%d want=%d body=%s", out.Code, tc.status, out.Body.String())
+			}
+			level := slog.LevelWarn.String()
+			if expected[tc.name] {
+				level = "TRACE"
+			}
+			if records := jsonRecords(t, &logs, "request"); len(records) != 1 || records[0]["level"] != level || records[0]["outcome"] != outcomeRejected {
+				t.Fatalf("want one %s record: %s", level, logs.String())
 			}
 			if !strings.Contains(out.Body.String(), `"type":"error"`) {
 				t.Fatal("missing native error envelope")

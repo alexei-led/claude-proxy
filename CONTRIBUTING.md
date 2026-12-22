@@ -2,13 +2,13 @@
 
 ## Requirements
 
-- Go 1.27.4 or later. The module requires Go 1.27.4.
+- Go 1.27.5 or later. The module requires Go 1.27.5.
 - golangci-lint 2.16.0, with a version-2 configuration.
 - Bash for the documented-command tests.
 - Node.js 22 or later for optional router-profile validation.
 
 The ChatGPT adapter pins the CLIProxyAPI translator, OIDC verifier and OAuth helpers in go.mod.
-Go 1.27.4 fixes the `net/http` issue [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859).
+Go 1.27.5 fixes the `ReverseProxy` issue [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052).
 CI and release builds pin this version. The module minimum also rejects older toolchains.
 The Makefile uses `GOTOOLCHAIN=local`. No Makefile target installs or upgrades tools.
 Windows is not a target because private-file rules use Unix ownership and no-follow opens.
@@ -90,6 +90,7 @@ Both CI and release use `make check` as the shared quality gate.
 The lint action installs the pinned binary without a separate lint run.
 `make check` performs schema validation, lint, formatting, vet, tests, race tests,
 build and the module verification and tidy checks.
+PR and main-branch CI also run a pinned `govulncheck` on Linux. It needs network access to the vulnerability database and is not part of `make check`.
 
 The release workflow starts only from a version tag.
 It first requires nonempty committed notes at `docs/releases/<tag>.md`.

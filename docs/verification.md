@@ -51,12 +51,14 @@ Remaining implementation work belongs in the [plan](plans/implement-claude-proxy
 | Tool                          | Version                  |
 | ----------------------------- | ------------------------ |
 | Go                            | 1.27.4, darwin/arm64     |
-| Module minimum                | Go 1.27.4                |
+| Module minimum                | Go 1.27.5                |
 | golangci-lint                 | 2.15.0                   |
 | Node.js for router validation | 24.15.0                  |
 | External router source        | 1.17.1, commit `7e1274b` |
 
-The proxy has no third-party Go modules.
+The proxy uses third-party Go modules for sign-in and translation.
+At v0.7.1, `go.mod` requires these directly: `coreos/go-oidc`, `go-jose/go-jose`, `google/uuid`,
+`router-for-me/CLIProxyAPI`, `golang.org/x/oauth2` and `golang.org/x/sys`.
 The external router source was not edited by this work.
 Automated checks used fake providers and dummy credentials.
 Approved live checks are recorded separately below.
@@ -77,7 +79,7 @@ No service or automatic startup was installed.
 | Example configuration                        | Both profiles passed `--check` with temporary owner-only dummy files                   |
 | Mixed router schema                          | Existing router validator accepted the four-model profile                              |
 | Invalid router profile and missing arguments | The development validator rejected both                                                |
-| Module inventory                             | `go list -m all` lists only the proxy module                                           |
+| Module inventory                             | At v0.7.1, the binary links 27 third-party modules (`go list -deps`)                   |
 | Workflow validation                          | actionlint and zizmor auditor checks passed during initial verification                |
 | Git hook validation                          | ShellCheck, shfmt and temporary-repository fixtures passed during initial verification |
 | Secret scan                                  | Gitleaks source scan passed with redacted output                                       |
@@ -102,7 +104,7 @@ Documented client commands use fake `claude` and `curl` functions during tests.
 | T9   | Public configuration procedure          | Profile-specific commands, no overwrite, reserved-header rejection and local catalog inspection              |
 | T10  | Mixed-provider workflow                 | Five scripted turns across four fake upstreams in each profile                                               |
 | T11  | Actual Claude Code/provider integration | Scoped live acceptance below, not full compatibility                                                         |
-| F1   | Dependency and privacy fitness          | Standard-library module inventory and focused behavior tests, no separate architecture test yet              |
+| F1   | Dependency and privacy fitness          | Pinned versions in `go.mod` and focused behavior tests, no separate architecture test yet                    |
 | F2   | Scope fitness                           | Behavior tests cover no rewriting, replay, fallback or automatic startup, broader scope tests remain pending |
 
 T7 and T10 do not establish large-history or long-stream capacity guarantees.
@@ -217,7 +219,7 @@ Risks are defined in the [architecture](design.md#risks).
 
 ## Release toolchain security
 
-The module minimum and CI/release pins require Go 1.27.4. The public advisory [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859) identifies earlier Go 1.27 releases as affected. It describes an HTTP/1 server crash from a `MaxBytesReader` header race. The [Go security announcement](https://groups.google.com/g/golang-announce/c/iY8TY0wWgbM) confirms the fix in Go 1.27.4.
+The module minimum and CI/release pins require Go 1.27.5, which fixes the `ReverseProxy` issue [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052). Go 1.27.4 was the earlier minimum: the public advisory [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859) identifies earlier Go 1.27 releases as affected. It describes an HTTP/1 server crash from a `MaxBytesReader` header race. The [Go security announcement](https://groups.google.com/g/golang-announce/c/iY8TY0wWgbM) confirms the fix in Go 1.27.4.
 
 Local `govulncheck` v1.9.0 found no vulnerabilities with Go 1.27.4 and the public database dated 2026-11-11. This is version and scanner evidence, not a reproduction of the crash in this proxy. Hosted CI and published-asset verification remain release gates.
 

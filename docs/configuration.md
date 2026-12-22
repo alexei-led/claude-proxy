@@ -34,7 +34,7 @@ By default, the managed broker binds a free loopback port. New configuration, se
 macOS tracks process exits with kqueue. Linux records the process birth identity and checks exit/zombie state. Unknown liveness prevents idle shutdown. Detached descendants must register through their own launcher; scanning unrelated processes is not supported.
 
 `connect` is an optional process-local client helper. It does not start a listener.
-It reads the configuration and local token without opening upstream key files, checks the complete local catalog, and replaces its process with the supplied command.
+It loads the configuration and its referenced credentials, as `run` does, and requires a registered server with the same snapshot, executable and `listen` address. It rejects any other listener before it sends the local token. It then registers its process, checks the complete local catalog, and replaces its process with the supplied command. The registration counts as a session, so `stop` refuses while that client runs.
 The child receives `ANTHROPIC_BASE_URL`, the separate access header and `CLAUDE_ROUTER_PROVIDER` set to the configuration's `router_provider` (`model-proxy` unless it names another). That name selects `<name>-router.json` in the child's Claude Code profile directory, except `anthropic` selects `router.json`. Two configurations over one account can run different router profiles.
 The parent environment and saved OAuth remain unchanged. Resolve conflicting client settings and policies before use.
 See [client setup](integration.md#6-start-the-opted-in-session) for constraints and the manual alternative.
@@ -250,7 +250,7 @@ It does not read Claude credential stores, Keychain or another process's environ
 Claude Code 2.1.348 marks two system prompt blocks, the previous step's tail and the newest block, all with one TTL: four breakpoints, the API limit. Anthropic looks back at most 20 positions from each breakpoint. When the main conversation runs on another model for more than about six steps, a return to the first model no longer finds the entry that model wrote before it left. The relay moves one breakpoint to bring that entry back in reach:
 
 - It tracks main-conversation Messages requests: `metadata.user_id` names a Claude session and the request has no `X-Claude-Code-Agent-Id` header. Every model and route counts, `codex_oauth` and `chatgpt_plan` included.
-- For each session and Claude model (an ID that starts with `claude-`), it remembers the blocks that carried message breakpoints in the last successful request, each with a hash of the prompt up to that block.
+- For each session and Claude model (an ID that starts with `claude-`), it remembers the blocks that carried message breakpoints in the last successful request, each with a hash of the prompt up to that block. For a marked request it remembers the breakpoints as sent: with the mark, without the one it replaced.
 - When the session's previous successful main request used another model, it adds `cache_control` to the newest remembered block that the prompt still repeats, with the TTL of the request's other breakpoints. If the request already has 4 breakpoints, the mark replaces the message breakpoint just before the newest one.
 - It adds nothing if a later breakpoint is fewer than 20 blocks after the remembered block, because the API's lookback already finds the entry.
 - It adds nothing if the entry's TTL has passed, the tools, system prompt or messages up to the block changed, the block already has a breakpoint, no breakpoint can be replaced, the request has a breakpoint the relay does not count (such as one inside tool result content), or the mark would put a longer TTL after a shorter one.
@@ -283,6 +283,8 @@ Native forwarding preserves SSE framing and model IDs.
 The relay does not forward the client's `Accept-Encoding`, so providers send uncompressed responses and the relay can read their token usage. A response that a provider compresses anyway is forwarded unchanged, without usage.
 An upstream 3xx, 4xx or 5xx response remains an upstream response.
 A broken stream ends without a synthetic completion or replay.
+
+On ChatGPT plan routes, the relay maps the error codes of the backend. `context_length_exceeded` becomes status 400 with the text `Prompt is too long`, so Claude Code can compact the conversation. Quota codes become 429. The relay holds the start of a stream until the model produces output, so an earlier error keeps its HTTP status. After output, the error is a streamed `error` event.
 
 ### Local errors
 
@@ -320,10 +322,15 @@ Most limits are implementation constants. Forwarding concurrency is configurable
 | Body read                     | 30 seconds                                                           |
 | Dial / TLS handshake          | 10 seconds each                                                      |
 | Upstream response-header wait | Default 180 seconds; configurable 1s–10m, per try                    |
+| Upstream body silence         | 10 minutes without a byte                                            |
+| One blocked client write      | 10 minutes                                                           |
 | Graceful shutdown             | 30 seconds, then active connections close                            |
 
-There is no whole-generation or stream-idle timeout.
-A stalled authenticated stream can hold a slot until cancellation or shutdown.
+There is no limit on the total length of a generation or stream.
+The relay aborts an upstream response that sends no bytes for 10 minutes. Each received byte restarts the wait. The request log shows `failure_cause` `idle_timeout`.
+A client that stops reading is disconnected after one write stays blocked for 10 minutes.
+Both free the forwarding slot. These two limits are fixed.
+A ChatGPT plan request that goes silent before any output gets a 504.
 Catalog requests do not use generation slots.
 A disconnected client cancels its upstream request.
 
@@ -331,12 +338,12 @@ A disconnected client cancels its upstream request.
 
 Logs record lifecycle events, one record per request that deserves attention, and a periodic traffic summary. The level of a request record depends on how the request ended:
 
-| Level   | Records                                                                               |
-| ------- | ------------------------------------------------------------------------------------- |
-| `warn`  | Any failure: local rejection, capacity 429, provider error, timeout, broken stream    |
-| `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups |
-| `debug` | Detailed successful generation records |
-| `trace` | Successful catalog requests and token counts without retries |
+| Level   | Records                                                                                                                                                                                                      |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `warn`  | Any failure except the expected rejections under `trace`: local rejection, capacity 429, provider error, timeout, broken stream                                                                              |
+| `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups                                                                                                                 |
+| `debug` | Detailed successful generation records                                                                                                                                                                       |
+| `trace` | Successful catalog requests and token counts without retries, and expected rejections: token counts for a model without a counting URL (404), and `HEAD` probes of unknown paths without the local key (401) |
 
 A setting shows its level and everything above it. The defaults are `debug` in a foreground terminal and `info` in a managed broker; `runtime.log_level` overrides both.
 
@@ -349,6 +356,7 @@ Each record has the profile, relay request ID, method, path kind (`messages`, `c
 | `outcome`                                                                  | `ok`, `rejected`, `busy`, `upstream_error`, `upstream_unreachable`, `timeout`, `upstream_broken`, `client_closed`, `credential_error` or `internal_error` |
 | `relay_request_id` | Local ID in the `X-Relay-Request-Id` response header. Each client retry gets a new ID. The relay does not send it upstream. |
 | `failure_origin`, `failure_cause` | Bounded failure source and cause. These fields do not contain raw errors or provider messages. |
+| `failure_code` | Error code from the ChatGPT backend, such as `context_length_exceeded`. Only short lowercase labels are recorded. |
 | `model`, `upstream`                                                        | Requested model and configured upstream of a recognized route                                                       |
 | `forwarded_model`                                                          | Safe, untruncated native model ID handed to the upstream proxy, when representable                                  |
 | `body_reported_model`                                                      | Model reported in a Messages JSON body or SSE `message_start.message.model`                                         |
@@ -394,7 +402,7 @@ The relay compares with the earlier request that this one extends in full, else 
 Each server counts requests per path, model and upstream from its start: outcomes, retries, tokens, and the 50th and 95th percentiles of time to first byte and of forwarded-request duration. Percentiles are upper bounds of fixed buckets from 100 ms to 5 minutes. Stats retain configured route labels only. Provider-reported model identities appear in request records, not aggregate keys or token totals.
 
 - `status` returns the counts since start or the last successful fixed-endpoint restart in its `stats` field. It also returns current `registered_clients`, `active_requests` and `tracking_uncertain` values. Traffic summaries include these current values too.
-- Registered clients are processes launched through `claude-proxy run`, including clients of a foreground server. They may be waiting for input or tools. Direct, manually configured clients are not registered; the display marks that limit. Active requests include direct clients and live streams, not idle HTTP connections. A `tracking_uncertain` value of `true` means at least one registered process could not be verified.
+- Registered clients are processes launched through `claude-proxy run` or `connect`, including clients of a foreground server. They may be waiting for input or tools. Direct, manually configured clients are not registered; the display marks that limit. Active requests include direct clients and live streams, not idle HTTP connections. A `tracking_uncertain` value of `true` means at least one registered process could not be verified.
 - Every 5 minutes, and once at shutdown, the log gets one `info` summary per route that had traffic in that period. Intervals without new traffic emit no summary. Catalog reads are left out. An idle live view does not redisplay these historical summaries; its current counts remain visible.
 
 ### Credential records

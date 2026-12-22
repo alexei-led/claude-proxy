@@ -113,6 +113,27 @@ func Ensure(ctx context.Context, path string, config *relay.Config) (Info, error
 	return waitForBroker(ctx, loc)
 }
 
+// Attach registers this process with the running server that matches the
+// selected configuration, generation and address. It never starts a server.
+// Only a successful call permits sending the local token to that address.
+func Attach(ctx context.Context, path string, config *relay.Config) error {
+	loc, err := locate(path, config)
+	if err != nil {
+		return err
+	}
+	info, err := exchangeForLaunch(ctx, loc, operationRegister)
+	if errors.Is(err, errNoRegistration) {
+		return errors.New("no registered proxy matches this configuration and installed executable; start it or use run")
+	}
+	if err != nil {
+		return err
+	}
+	if info.Address != config.Listen() {
+		return errors.New("the registered proxy does not serve the configured address; use run")
+	}
+	return nil
+}
+
 func waitForBroker(ctx context.Context, loc location) (Info, error) {
 	for {
 		info, err := exchange(ctx, loc, request{Operation: operationRegister, PID: os.Getpid(), Generation: loc.identity})

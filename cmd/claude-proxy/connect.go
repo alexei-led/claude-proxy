@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alexei-led/claude-proxy/internal/managed"
 	"github.com/alexei-led/claude-proxy/internal/relay"
 )
 
@@ -48,10 +49,11 @@ func prepareConnect(ctx context.Context, args, parent []string, preflight launch
 	if err := flags.Parse(args); err != nil || *path == "" || flags.NArg() == 0 {
 		return nil, nil, errors.New("expected connect --config PATH -- COMMAND [ARGS]")
 	}
-	config, err := relay.LoadClientConfig(*path)
+	server, err := relay.LoadConfig(*path)
 	if err != nil {
 		return nil, nil, err
 	}
+	config := server.ClientAt(server.Listen())
 	environment, err := clientEnvironment(parent, config)
 	if err != nil {
 		return nil, nil, err
@@ -61,6 +63,10 @@ func prepareConnect(ctx context.Context, args, parent []string, preflight launch
 		return nil, nil, err
 	}
 	if err := preflight(ctx, command, config.BaseURL); err != nil {
+		return nil, nil, err
+	}
+	// The token goes only to a server registered in the private control socket.
+	if err := managed.Attach(ctx, *path, server); err != nil {
 		return nil, nil, err
 	}
 	if err := checkCatalog(ctx, config); err != nil {

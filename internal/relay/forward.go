@@ -66,9 +66,9 @@ func newTransport(limit int, headerWait time.Duration) *http.Transport {
 }
 
 func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy {
-	var transport http.RoundTripper = s.transport
+	var transport http.RoundTripper = idleTransport{s}
 	if route.attempts > 1 {
-		transport = &retrier{base: s.transport, attempts: route.attempts, delay: retryBaseDelay}
+		transport = &retrier{base: transport, attempts: route.attempts, delay: retryBaseDelay}
 	}
 	return &httputil.ReverseProxy{
 		Transport:     transport,

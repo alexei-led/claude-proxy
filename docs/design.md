@@ -14,18 +14,18 @@ See [verification](verification.md) for evidence and open acceptance gates.
 | --- | --------------------------------------------------------------------------------------------------------------- |
 | D1  | One Go binary with an embedded translator for explicit ChatGPT plan routes (`chatgpt_plan`, `codex_oauth`)      |
 | D2  | Native passthrough by default; translation only on explicit ChatGPT plan routes                                 |
-| D3  | Independent personal/work processes, listeners and credentials                                                  |
+| D3  | Separate processes, listeners and credentials for personal/work native routes                                   |
 | D4  | Explicit destinations only, with no shared credential pool or account switching                                 |
 | D5  | Model metadata, classifier calls and routing policy stay in model-router                                        |
-| D6  | Exact native model IDs, with no proxy aliases or model rewriting                                                |
+| D6  | Exact model IDs on native routes; only plan routes may map an ID (`upstream_model`)                             |
 | D7  | No provider fallback; optional retry only of 503/529 answers and failed dials                                   |
 | D8  | Loopback listener and a separate local access token                                                             |
 | D9  | Explicit startup and fixed-mode configuration reload; no login service or automatic reload                      |
 | D10 | Process-local client configuration; a reused Codex/Pi grant is written only by a refresh under the owner's lock |
 
 The relay owns exact routing and admission. The ChatGPT adapter uses a pinned translator SDK.
-`run` discovers or starts a private managed broker and registers the client process before exec. `connect` attaches to an already started foreground server. Matching foreground servers are also discoverable by `run`; a repeated manual start reports an existing server without changing its mode.
-The managed generation snapshots only the selected configuration and referenced credentials. In opt-in fixed mode, the private control socket and lifecycle lock are keyed by canonical configuration path. An explicit restart checks compatibility before replacing the relay snapshot at the request gate. The broker holds the same listener, HTTP server and process watches. It never opens a port ownership gap for clients that retain their token. The attach-only `connect` reader still opens only the selected configuration and its local token.
+`run` discovers or starts a private managed broker and registers the client process before exec. `connect` attaches to an already started server: it registers its process in the private control registry, which proves the listener, before it sends the local token. Matching foreground servers are also discoverable by `run`; a repeated manual start reports an existing server without changing its mode.
+The managed generation snapshots only the selected configuration and referenced credentials. In opt-in fixed mode, the private control socket and lifecycle lock are keyed by canonical configuration path. An explicit restart checks compatibility before replacing the relay snapshot at the request gate. The broker holds the same listener, HTTP server and process watches. It never opens a port ownership gap for clients that retain their token. The attach-only `connect` command opens the same referenced files as `run`, because it computes the expected generation.
 Claude Code owns the native Anthropic login. A ChatGPT plan route is authorized explicitly by `codex-login`, or it reuses an existing Codex CLI or Pi credential. Both renew with the credential owner's write lock, shared by broker generations; a rotation the owner persisted first is reused.
 It does not execute tools or add missing provider capabilities.
 
@@ -59,6 +59,8 @@ Both modes translate Anthropic Messages to OpenAI Responses with the same embedd
 | `codex_oauth`  | Existing Codex CLI or Pi `auth.json`       | `https://chatgpt.com/backend-api/codex/responses` | Personal and work grants; the Codex client        |
 
 `codex_oauth` adds `Chatgpt-Account-Id`, `Originator` and `OpenAI-Beta` headers. When the JSON string in `metadata.user_id` contains a `session_id`, it sends the same opaque key as `prompt_cache_key` and the `Session-Id` header. The key is scoped to the relay and Codex credential. A compatible configuration reload keeps that scope. Stopping and starting a new relay process changes it. Subagents with the same session ID share the key. An opaque user ID or malformed metadata does not supply a cache key. Its credential file is read for every request; an expiring token is refreshed under the owning tool's write lock and written back before use. The lock serializes writes, not the owner's own network exchange. Proxy processes hold a `flock` on a Pi lock directory while they remove it and check that the path still names the same directory. Pi does not take that `flock`, so its own stale recovery can still race ours. A read-only file is served until expiry and never rewritten.
+
+One case breaks "written back before use". If the write fails, the proxy serves the new grant from memory and retries the write on later requests. If the proxy stops before a write succeeds, the new refresh token is lost. Sign in again with Codex or Pi.
 
 ## Components
 
@@ -126,6 +128,7 @@ There is no fallback to another model or provider.
 
 A response body is never accumulated as a full stream.
 After response commitment, a transport error ends the connection.
+An upstream body that sends no bytes for 10 minutes is aborted. Each read restarts the wait, so a long stream is not cut. One blocked write to the client has the same limit.
 Native forwarding preserves transport failures. The ChatGPT adapter translates explicit upstream failure events to Anthropic errors and treats premature EOF as a broken stream.
 
 ### C4: catalog → mixed router profile

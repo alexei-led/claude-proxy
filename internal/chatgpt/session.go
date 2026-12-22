@@ -81,7 +81,7 @@ func exchange(ctx context.Context, form url.Values) (tokenResponse, error) {
 		return tokenResponse{}, ErrLogin
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
 		return tokenResponse{}, ErrUnavailable
 	}
 	var t tokenResponse
