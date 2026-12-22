@@ -10,7 +10,7 @@ import (
 )
 
 // LevelTrace marks records with no troubleshooting value: successful catalog
-// and token-count requests without retries.
+// and token-count requests without retries, and expected rejections.
 const LevelTrace = slog.LevelDebug - 4
 
 const (
@@ -108,6 +108,9 @@ func requestOutcome(w *responseSummary, aborted, clientGone bool) string {
 // logRequest writes one access record. Optional fields appear only when set.
 func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kind, result string, elapsed time.Duration) {
 	level := requestLevel(kind, result, w.retries)
+	if w.expected {
+		level = LevelTrace
+	}
 	detailed := true
 	if result == outcomeOK && kind == kindMessages && level == slog.LevelInfo && s.logger != nil {
 		if s.logger.Enabled(ctx, slog.LevelDebug) {

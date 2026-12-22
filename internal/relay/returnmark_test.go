@@ -205,12 +205,35 @@ func TestReturnMarkSkipsAnInjectedTail(t *testing.T) {
 	}
 }
 
+// The mark, not the breakpoint it replaced, is what the next return falls back
+// to when the newest block does not repeat.
+func TestReturnMarkIsRemembered(t *testing.T) {
+	for name, breakpoints := range map[string][]blockAt{"replaced breakpoint": {{21, 1}}, "free slot": nil} {
+		t.Run(name, func(t *testing.T) {
+			back := claudeBody(markOpus, 11, markLong, breakpoints...)
+			back = append(back[:len(back)-2:len(back)-2], `,{"role":"system","content":[{"type":"text","text":"reminder","cache_control":`+markLong+`}]}]}`...)
+			marks := newReturnMarks()
+			commitSteps(t, marks, markStep{markBody(markOpus, 2, markLong), markOpus}, markStep{markBody(markSonnet, 10, markLong), markSonnet},
+				markStep{back, markOpus}, markStep{markBody(markSonnet, 20, markLong), markSonnet})
+			out, pending := sendMark(marks, markBody(markOpus, 21, markLong), markOpus, nil)
+			if want := claudeBody(markOpus, 21, markLong, blockAt{4, 0}, blockAt{42, 0}); !added(pending) || !bytes.Equal(out, want) {
+				t.Fatalf("return was not marked at the previous mark: %v", markControls(t, out))
+			}
+		})
+	}
+}
+
 func TestReturnMarkFreeSlot(t *testing.T) {
 	// Without the tool call breakpoint the request has a free slot.
 	back := claudeBody(markOpus, 11, markLong, blockAt{22, 0})
 	out, pending := leaveAndReturn(t, markStep{back, markOpus}, nil)
 	if !added(pending) || !bytes.Equal(out, claudeBody(markOpus, 11, markLong, blockAt{4, 0}, blockAt{22, 0})) {
 		t.Fatalf("marked body: %s", out)
+	}
+	// A mark after the only message breakpoint is remembered last.
+	early := claudeBody(markOpus, 11, markLong, blockAt{0, 0})
+	if _, pending := leaveAndReturn(t, markStep{early, markOpus}, nil); !added(pending) || len(pending.points) != 2 || pending.points[1].message != 4 {
+		t.Fatalf("points: %+v", pending.points)
 	}
 }
 

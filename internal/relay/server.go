@@ -84,6 +84,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	kind := pathKind(r)
 	defer s.finishRequest(r.Context(), summary, r.Method, kind)
 	if !localAccess(r.Header, s.config.token) {
+		// Claude Code probes connectivity without the local key.
+		summary.expected = r.Method == http.MethodHead && kind == kindUnknown && len(r.Header.Values(localKeyHeader)) == 0
 		localError(summary, http.StatusUnauthorized)
 		return
 	}
@@ -217,6 +219,8 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		target = entry.upstream.count
 	}
 	if target == nil {
+		// Claude Code then estimates the token count itself.
+		w.expected = kind == kindCountTokens
 		localError(w, http.StatusNotFound)
 		return
 	}

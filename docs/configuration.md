@@ -250,7 +250,7 @@ It does not read Claude credential stores, Keychain or another process's environ
 Claude Code 2.1.348 marks two system prompt blocks, the previous step's tail and the newest block, all with one TTL: four breakpoints, the API limit. Anthropic looks back at most 20 positions from each breakpoint. When the main conversation runs on another model for more than about six steps, a return to the first model no longer finds the entry that model wrote before it left. The relay moves one breakpoint to bring that entry back in reach:
 
 - It tracks main-conversation Messages requests: `metadata.user_id` names a Claude session and the request has no `X-Claude-Code-Agent-Id` header. Every model and route counts, `codex_oauth` and `chatgpt_plan` included.
-- For each session and Claude model (an ID that starts with `claude-`), it remembers the blocks that carried message breakpoints in the last successful request, each with a hash of the prompt up to that block.
+- For each session and Claude model (an ID that starts with `claude-`), it remembers the blocks that carried message breakpoints in the last successful request, each with a hash of the prompt up to that block. For a marked request it remembers the breakpoints as sent: with the mark, without the one it replaced.
 - When the session's previous successful main request used another model, it adds `cache_control` to the newest remembered block that the prompt still repeats, with the TTL of the request's other breakpoints. If the request already has 4 breakpoints, the mark replaces the message breakpoint just before the newest one.
 - It adds nothing if a later breakpoint is fewer than 20 blocks after the remembered block, because the API's lookback already finds the entry.
 - It adds nothing if the entry's TTL has passed, the tools, system prompt or messages up to the block changed, the block already has a breakpoint, no breakpoint can be replaced, the request has a breakpoint the relay does not count (such as one inside tool result content), or the mark would put a longer TTL after a shorter one.
@@ -338,12 +338,12 @@ A disconnected client cancels its upstream request.
 
 Logs record lifecycle events, one record per request that deserves attention, and a periodic traffic summary. The level of a request record depends on how the request ended:
 
-| Level   | Records                                                                               |
-| ------- | ------------------------------------------------------------------------------------- |
-| `warn`  | Any failure: local rejection, capacity 429, provider error, timeout, broken stream    |
-| `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups |
-| `debug` | Detailed successful generation records |
-| `trace` | Successful catalog requests and token counts without retries |
+| Level   | Records                                                                                                                                                                                                      |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `warn`  | Any failure except the expected rejections under `trace`: local rejection, capacity 429, provider error, timeout, broken stream                                                                              |
+| `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups                                                                                                                 |
+| `debug` | Detailed successful generation records                                                                                                                                                                       |
+| `trace` | Successful catalog requests and token counts without retries, and expected rejections: token counts for a model without a counting URL (404), and `HEAD` probes of unknown paths without the local key (401) |
 
 A setting shows its level and everything above it. The defaults are `debug` in a foreground terminal and `info` in a managed broker; `runtime.log_level` overrides both.
 
