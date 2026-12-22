@@ -19,6 +19,23 @@ import (
 	"github.com/alexei-led/claude-proxy/internal/relay"
 )
 
+func TestMain(m *testing.M) {
+	// The fixed-endpoint helper is this binary started by the proxy: keep the
+	// environment it was given. Everywhere else, a proxy-configured shell must
+	// not change test results.
+	if os.Args[len(os.Args)-1] != fixedClientArgument {
+		for _, entry := range os.Environ() {
+			name, _, _ := strings.Cut(entry, "=")
+			if strings.HasPrefix(name, "ANTHROPIC_") || strings.HasPrefix(name, "CLAUDE_CODE_") || strings.HasPrefix(name, "CLAUDE_ROUTER_") {
+				if err := os.Unsetenv(name); err != nil {
+					panic(err)
+				}
+			}
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func fixture(t *testing.T, idle string) (string, *relay.Config) {
 	t.Helper()
 	dir := t.TempDir()

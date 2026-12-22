@@ -123,7 +123,9 @@ func NewCodexSource(path, credential string) (*CodexSource, error) {
 }
 
 // Access returns a usable grant, renewing an expiring credential under the
-// owning tool's lock. A renewed grant is persisted before this returns.
+// owning tool's lock. A renewed grant is persisted before this returns. If the
+// write fails, the grant is served from memory and the write is retried later; a
+// process exit before then loses the rotated refresh token.
 func (s *CodexSource) Access(ctx context.Context) (CodexGrant, error) {
 	credential, err := s.current()
 	if err != nil {
