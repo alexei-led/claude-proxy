@@ -14,15 +14,11 @@ concurrency:
 
 jobs:
   check:
-    name: Go checks (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Go checks
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -38,6 +34,8 @@ jobs:
           install-only: true
       - name: Project checks
         run: make check
+      # The macOS tests run in the pre-push hook. This finds code that does not compile there.
+      - name: Vet macOS code
+        run: GOOS=darwin go vet ./...
       - name: Vulnerability check
-        if: runner.os == 'Linux'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
