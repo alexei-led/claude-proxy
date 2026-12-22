@@ -85,7 +85,8 @@ They do not modify or stage files.
 
 ## CI and release
 
-PR and main-branch CI run on Linux and macOS.
+PR and main-branch CI run on Linux. CI also vets the macOS code, but does not run it.
+The macOS tests run in the pre-push hook. If you do not push from a Mac, ask for a `make check` on one before you merge a change to macOS-specific code.
 Both CI and release use `make check` as the shared quality gate.
 The lint action installs the pinned binary without a separate lint run.
 `make check` performs schema validation, lint, formatting, vet, tests, race tests,
