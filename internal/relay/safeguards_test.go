@@ -231,7 +231,7 @@ func TestAutoModePlanTranslation(t *testing.T) {
 		}
 		out := httptest.NewRecorder()
 		summary := &responseSummary{ResponseWriter: out}
-		body, err := server.prepareSafeguards(summary, req, raw)
+		body, err := server.prepareSafeguards(summary, req, raw, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +349,7 @@ func TestAutoModeRejectsAmbiguousRequest(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := autoModeRequest(tc.body)
-			_, err := server.prepareSafeguards(&responseSummary{}, req, []byte(tc.body))
+			_, err := server.prepareSafeguards(&responseSummary{}, req, []byte(tc.body), true)
 			if err == nil {
 				t.Fatal("accepted an ambiguous safety review request")
 			}

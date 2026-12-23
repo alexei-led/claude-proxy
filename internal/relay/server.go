@@ -233,8 +233,8 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		localError(w, http.StatusNotFound)
 		return
 	}
-	if kind == kindMessages && entry.autoMode {
-		body, err = s.prepareSafeguards(w, r, body)
+	if entry.autoMode {
+		body, err = s.prepareSafeguards(w, r, body, kind == kindMessages)
 		if err != nil {
 			localError(w, http.StatusBadRequest)
 			return

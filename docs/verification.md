@@ -290,7 +290,13 @@ A local smoke run used the built binary and a fake provider on loopback with dum
 
 Local tests cover native JSON and SSE replies, translated tool calls, and unchanged upstream review on non-opted-in routes. Fake classifiers cover the Chat Completions, direct and wrapped System One, and OpenAI Decisions wire formats. Rejected IDs, malformed probabilities or SSE, refusals, partial tool input, and omitted user instructions do not produce permissive verdicts.
 
-On 2026-12-23, Claude Code 2.1.357 in `auto` mode used a source build through the personal Codex route to `gpt-6-luna`. It called Read on a synthetic file and returned the marker. The local System One endpoint received **zero** requests. This verifies the Codex tool loop, not that Claude Code requested or honored server review. The Codex credential was unchanged. Jev, Clef, Valar and OpenAI Decisions were not contacted through the relay. A client-observed allow and deny for a call that requires server review remain open acceptance checks.
+On 2026-12-23, Claude Code 2.1.357 in `auto` mode used a source build through the personal Codex route to `gpt-6-luna`. The first run returned a synthetic file marker but sent no request to the classifier: the relay marked the review unavailable because a user-message block exceeded 2,000 bytes. A local fixture then captured an ordinary 3,698-byte client context block. The relay now reserves the history budget for complete user text first.
+
+After the fix:
+
+- **Live generation:** A second personal Codex run with `gpt-6-luna` produced one proposed Read. The loopback System One endpoint returned `not_flagged` for that call; Claude Code completed Read and returned the file marker. The Codex credential was unchanged.
+- **Local client verdicts:** Two real Claude Code sessions used a loopback Messages generator and a loopback System One classifier. One Read completed after `not_flagged`. One Write returned an error after `flagged` and did not create the synthetic file. Each session sent one classifier request.
+- **Not verified:** A denied action with a hosted generation model, live classifier endpoints through the relay, and other native model providers in Claude Code. The fixture results do not calibrate the threshold or measure classifier accuracy.
 
 ## OAuth usage for v0.7.1
 

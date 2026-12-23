@@ -138,6 +138,16 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	if w.returnMark != nil && w.returnMark.added {
 		attrs = append(attrs, slog.Bool("return_mark", true))
 	}
+	if w.review != nil {
+		attrs = append(attrs, slog.Bool("review_requested", true))
+		if w.review.abstained != 0 {
+			attrs = append(attrs, slog.Int("review_abstained", w.review.abstained))
+		}
+		add("review_failure", w.review.failure)
+		if w.review.httpStatus != 0 {
+			attrs = append(attrs, slog.Int("classifier_http_status", w.review.httpStatus))
+		}
+	}
 	if !detailed {
 		add("model", w.model)
 		add("upstream", w.upstream)
@@ -152,16 +162,6 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	add("failure_origin", w.failureOrigin)
 	add("failure_cause", w.failureCause)
 	add("failure_code", w.failureCode)
-	if w.review != nil {
-		attrs = append(attrs, slog.Bool("review_requested", true))
-		if w.review.abstained != 0 {
-			attrs = append(attrs, slog.Int("review_abstained", w.review.abstained))
-		}
-		add("review_failure", w.review.failure)
-		if w.review.httpStatus != 0 {
-			attrs = append(attrs, slog.Int("classifier_http_status", w.review.httpStatus))
-		}
-	}
 	add("model", w.model)
 	add("upstream", w.upstream)
 	if w.forwarded {

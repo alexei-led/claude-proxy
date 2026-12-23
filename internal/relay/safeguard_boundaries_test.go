@@ -31,14 +31,15 @@ func TestAutoModeRequestReviewBoundary(t *testing.T) {
 		{"unknown beta", "dangerous-tool-use-2099-01-01", userText, reviewTestContext, true, false},
 		{"full evidence", safeguardBeta, userText, reviewTestContext, false, false},
 		{"large environment", safeguardBeta, userText, fmt.Sprintf(rawContext, strings.Repeat("x", maxReviewContext)), false, true},
-		{"clipped user intent", safeguardBeta, strings.Repeat("Read notes. ", 220), reviewTestContext, false, true},
+		{"long user block", safeguardBeta, strings.Repeat("Read notes. ", 350), reviewTestContext, false, false},
+		{"overflowing user history", safeguardBeta, strings.Repeat("x", maxReviewHistory), reviewTestContext, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":%s}]}`, testModel, tc.history, tc.data)
 			req := request(http.MethodPost, messagesPath, raw)
 			req.Header.Set("Anthropic-Beta", tc.beta)
 			summary := &responseSummary{}
-			output, err := srv.prepareSafeguards(summary, req, []byte(raw))
+			output, err := srv.prepareSafeguards(summary, req, []byte(raw), true)
 			if tc.reject {
 				if !errors.Is(err, errSafeguardProtocol) || output != nil {
 					t.Fatal("forwarded a review request without a supported beta")
@@ -59,6 +60,38 @@ func TestAutoModeRequestReviewBoundary(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAutoModeTokenCountDoesNotForwardReview(t *testing.T) {
+	server := newTestRelay(t, testConfig(t))
+	body := fmt.Sprintf(reviewTestRequest, testModel, false)
+	r := request(http.MethodPost, messagesPath+"/count_tokens", body)
+	r.Header.Set("Anthropic-Beta", reviewOtherBeta+", "+safeguardBeta)
+	summary := &responseSummary{}
+	got, err := server.prepareSafeguards(summary, r, []byte(body), false)
+	if err != nil || summary.review != nil || strings.Contains(string(got), "classifier_context") ||
+		r.Header.Get("Anthropic-Beta") != reviewOtherBeta {
+		t.Fatalf("token count did not isolate review context: %v", err)
+	}
+}
+
+func TestAutoModeHistoryPreservesOlderUserText(t *testing.T) {
+	const userText = "Read the synthetic notes; do not modify them."
+	messages := make([]string, 1, 61)
+	messages[0] = fmt.Sprintf(`{"role":"user","content":%q}`, userText)
+	for i := range 60 {
+		messages = append(messages, fmt.Sprintf(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-%d","content":%q}]}`, i, strings.Repeat("x", 600)))
+	}
+	history, limited, err := reviewHistory(json.RawMessage("[" + strings.Join(messages, ",") + "]"))
+	if err != nil || limited || len(history) < 2 || len(history) >= len(messages) {
+		t.Fatalf("expected a bounded history without losing user intent: %v, limited=%t, messages=%d", err, limited, len(history))
+	}
+	if history[0].Role != roleUser || history[0].Content[0].Data != userText {
+		t.Fatal("user instruction is missing from history")
+	}
+	if !strings.Contains(history[len(history)-1].Content[0].Data, "fixture-59") {
+		t.Fatal("recent tool evidence not preferred")
 	}
 }
 

@@ -189,6 +189,9 @@ func requestDetails(values map[string]slog.Value) string {
 			parts = append(parts, v)
 		}
 	}
+	if review := reviewDetails(values); review != "" {
+		parts = append(parts, review)
+	}
 	result := text(values, "outcome")
 	for _, key := range []string{"outcome", "category", "error_type"} {
 		if value := text(values, key); value != "" && value != "ok" {
@@ -220,6 +223,22 @@ func requestDetails(values map[string]slog.Value) string {
 		parts = append(parts, "id "+id)
 	}
 	return joinParts(parts)
+}
+
+func reviewDetails(values map[string]slog.Value) string {
+	if v := values["review_requested"]; v.Kind() != slog.KindBool || !v.Bool() {
+		return ""
+	}
+	if failure := text(values, "review_failure"); failure != "" {
+		if status := count(values, "classifier_http_status"); status != 0 {
+			return fmt.Sprintf("review %s (HTTP %d)", failure, status)
+		}
+		return "review " + failure
+	}
+	if abstained := count(values, "review_abstained"); abstained != 0 {
+		return fmt.Sprintf("review abstained ×%d", abstained)
+	}
+	return "review requested"
 }
 
 func statsDetails(values map[string]slog.Value) string {
