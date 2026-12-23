@@ -455,7 +455,7 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 				return errors.New("missing response.created")
 			}
 			chunks := builtin.Registry().TranslateStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, append([]byte("data: "), event...), &state)
-			held, err = planStreamChunks(ctx, w, &history, review, held, chunks)
+			held, err = planStreamChunks(ctx, w, &history, review, held, chunks, h.Type == planIncomplete)
 			if err != nil {
 				return err
 			}
@@ -473,7 +473,7 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 			}
 		} else if done {
 			out := builtin.Registry().TranslateNonStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, event, &state)
-			return writePlanMessage(ctx, w, &history, out, prefix)
+			return writePlanMessage(ctx, w, &history, out, prefix, h.Type == planIncomplete)
 		}
 		if done {
 			return review.complete()
@@ -481,7 +481,10 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 	}
 }
 
-func planStreamChunks(ctx context.Context, w *responseSummary, history *planStreamHistory, review *reviewedStream, held []byte, chunks [][]byte) ([]byte, error) {
+func planStreamChunks(ctx context.Context, w *responseSummary, history *planStreamHistory, review *reviewedStream, held []byte, chunks [][]byte, incomplete bool) ([]byte, error) {
+	if review != nil {
+		review.incomplete = incomplete
+	}
 	for _, chunk := range chunks {
 		chunk = history.mark(chunk, w)
 		if review != nil {
@@ -496,13 +499,13 @@ func planStreamChunks(ctx context.Context, w *responseSummary, history *planStre
 	return held, nil
 }
 
-func writePlanMessage(ctx context.Context, w *responseSummary, history *planStreamHistory, out []byte, prefix string) error {
+func writePlanMessage(ctx context.Context, w *responseSummary, history *planStreamHistory, out []byte, prefix string, incomplete bool) error {
 	if len(out) == 0 {
 		return errors.New("empty translated response")
 	}
 	out = history.message(markPlanJSON(out, prefix), w)
 	if w.review != nil {
-		next, err := w.review.message(ctx, out)
+		next, err := w.review.message(ctx, out, incomplete)
 		if err != nil {
 			return err
 		}

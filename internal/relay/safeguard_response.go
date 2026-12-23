@@ -23,12 +23,16 @@ type safeguardTransport struct{ base http.RoundTripper }
 
 func (t safeguardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	response, err := t.base.RoundTrip(req)
-	if err != nil || response.StatusCode != http.StatusOK {
+	if err != nil {
 		return response, err
 	}
 	summary, _ := req.Context().Value(summaryKey{}).(*responseSummary)
-	if summary == nil || summary.review == nil {
+	if summary == nil || summary.review == nil || response.StatusCode >= http.StatusBadRequest {
 		return response, nil
+	}
+	if response.StatusCode != http.StatusOK {
+		_ = response.Body.Close()
+		return nil, errSafeguardProtocol
 	}
 	if err := reviewResponse(req.Context(), response, summary.review); err != nil {
 		_ = response.Body.Close()
@@ -53,7 +57,7 @@ func reviewResponse(ctx context.Context, response *http.Response, review *safegu
 		}
 		// Release the generation connection before making a classifier call.
 		_ = response.Body.Close()
-		out, err := review.message(ctx, raw)
+		out, err := review.message(ctx, raw, false)
 		if err != nil {
 			return err
 		}
@@ -79,7 +83,7 @@ type reviewContentBlock struct {
 	Input json.RawMessage `json:"input"`
 }
 
-func (r *safeguardReview) message(ctx context.Context, raw []byte) ([]byte, error) {
+func (r *safeguardReview) message(ctx context.Context, raw []byte, incomplete bool) ([]byte, error) {
 	var message struct {
 		Type    string               `json:"type"`
 		Content []reviewContentBlock `json:"content"`
@@ -92,7 +96,7 @@ func (r *safeguardReview) message(ctx context.Context, raw []byte) ([]byte, erro
 	for i, block := range message.Content {
 		if block.Type == toolUse {
 			calls = append(calls, reviewCall{ID: block.ID, Name: block.Name, Input: block.Input,
-				incomplete: i == len(message.Content)-1 && truncatedTurn(message.Stop)})
+				incomplete: incomplete || i == len(message.Content)-1 && truncatedTurn(message.Stop)})
 		}
 	}
 	var fields map[string]json.RawMessage
@@ -121,11 +125,11 @@ func (b *reviewedBody) Read(out []byte) (int, error) {
 			return 0, io.EOF
 		}
 		frame, err := readReviewFrame(b.scanner)
-		if err != nil {
-			return 0, err
+		if err == nil {
+			b.pending, err = b.stream.frame(b.ctx, frame)
 		}
-		b.pending, err = b.stream.frame(b.ctx, frame)
 		if err != nil {
+			b.stream.review.failure = reviewInvalidProtocol
 			return 0, err
 		}
 	}
@@ -156,11 +160,12 @@ func readReviewFrame(scanner *bufio.Scanner) ([]byte, error) {
 type reviewedStream struct {
 	review            *safeguardReview
 	active            map[int]*streamedReviewCall
-	seenBlocks        map[int]bool
+	nextIndex         int
 	calls             []*streamedReviewCall
 	lastIndex         int
 	argBytes          int
 	stop              string
+	incomplete        bool
 	finalDelta        map[string]json.RawMessage
 	started, finished bool
 }
@@ -173,7 +178,7 @@ type streamedReviewCall struct {
 }
 
 func (r *safeguardReview) stream() *reviewedStream {
-	return &reviewedStream{review: r, active: make(map[int]*streamedReviewCall), seenBlocks: make(map[int]bool)}
+	return &reviewedStream{review: r, active: make(map[int]*streamedReviewCall)}
 }
 
 func (s *reviewedStream) complete() error {
@@ -217,7 +222,7 @@ func (s *reviewedStream) frame(ctx context.Context, frame []byte) ([]byte, error
 		Delta   map[string]json.RawMessage `json:"delta"`
 		Results json.RawMessage            `json:"safeguard_results"`
 	}
-	if jsonv2.Unmarshal(data, &event) != nil || event.Type == "" || (name != "" && name != event.Type) {
+	if jsonv2.Unmarshal(data, &event) != nil || event.Type == "" || name != event.Type {
 		return nil, errSafeguardProtocol
 	}
 	// Only this relay may supply a verdict on a locally reviewed stream.
@@ -231,7 +236,8 @@ func (s *reviewedStream) frame(ctx context.Context, frame []byte) ([]byte, error
 		s.finished = true
 		return frame, nil
 	case eventMessageStart:
-		if s.started {
+		var initial []json.RawMessage
+		if s.started || jsonv2.Unmarshal(event.Message["content"], &initial) != nil || initial == nil || len(initial) != 0 {
 			return nil, errSafeguardProtocol
 		}
 		s.started = true
@@ -256,6 +262,11 @@ func reviewFrameData(frame []byte) (string, []byte, error) {
 	var name string
 	var data []byte
 	for line := range bytes.SplitSeq(frame, []byte("\n")) {
+		// ScanLines normalizes CRLF but leaves other CR bytes inside a line.
+		// Never relay bytes that downstream SSE decoders may split differently.
+		if bytes.ContainsRune(line, '\r') || bytes.HasPrefix(line, []byte("\xef\xbb\xbf")) {
+			return "", nil, errSafeguardProtocol
+		}
 		field, value, _ := bytes.Cut(line, []byte(":"))
 		value = bytes.TrimPrefix(value, []byte(" "))
 		switch string(field) {
@@ -279,11 +290,11 @@ func (s *reviewedStream) blockEvent(kind string, index int, block reviewContentB
 	current, exists := s.active[index]
 	switch kind {
 	case "content_block_start":
-		if s.seenBlocks[index] || block.Type == "" {
+		if index != s.nextIndex || block.Type == "" {
 			return false
 		}
-		s.seenBlocks[index] = true
-		s.lastIndex = max(s.lastIndex, index)
+		s.nextIndex++
+		s.lastIndex = index
 		if block.Type == toolUse {
 			current = &streamedReviewCall{index: index, call: reviewCall{ID: block.ID, Name: block.Name}}
 			s.appendArgs(current, block.Input, false)
@@ -300,7 +311,8 @@ func (s *reviewedStream) blockEvent(kind string, index int, block reviewContentB
 		}
 		if deltaType == "input_json_delta" {
 			var part string
-			if current == nil || json.Unmarshal(delta["partial_json"], &part) != nil {
+			if current == nil || jsonv2.Unmarshal(delta["partial_json"], &part) != nil ||
+				bytes.Equal(bytes.TrimSpace(delta["partial_json"]), []byte("null")) {
 				return false
 			}
 			s.appendArgs(current, []byte(part), true)
@@ -317,7 +329,7 @@ func (s *reviewedStream) blockEvent(kind string, index int, block reviewContentB
 }
 
 func (s *reviewedStream) appendArgs(current *streamedReviewCall, data []byte, partial bool) {
-	if current.call.incomplete {
+	if current.call.incomplete || partial && len(data) == 0 {
 		return
 	}
 	if partial && !current.delta {
@@ -380,7 +392,7 @@ func (s *reviewedStream) end(ctx context.Context, frame []byte) ([]byte, error) 
 		if item.delta {
 			call.Input = item.partial
 		}
-		call.incomplete = call.incomplete || (item.index == s.lastIndex && truncatedTurn(s.stop))
+		call.incomplete = call.incomplete || s.incomplete || (item.index == s.lastIndex && truncatedTurn(s.stop))
 		calls = append(calls, call)
 	}
 	var delta map[string]json.RawMessage

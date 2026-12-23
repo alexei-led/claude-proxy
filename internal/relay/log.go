@@ -111,6 +111,9 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	if w.expected {
 		level = LevelTrace
 	}
+	if w.review != nil && w.review.failure != "" {
+		level = slog.LevelWarn
+	}
 	detailed := true
 	if result == outcomeOK && kind == kindMessages && level == slog.LevelInfo && s.logger != nil {
 		if s.logger.Enabled(ctx, slog.LevelDebug) {
@@ -149,6 +152,16 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	add("failure_origin", w.failureOrigin)
 	add("failure_cause", w.failureCause)
 	add("failure_code", w.failureCode)
+	if w.review != nil {
+		attrs = append(attrs, slog.Bool("review_requested", true))
+		if w.review.abstained != 0 {
+			attrs = append(attrs, slog.Int("review_abstained", w.review.abstained))
+		}
+		add("review_failure", w.review.failure)
+		if w.review.httpStatus != 0 {
+			attrs = append(attrs, slog.Int("classifier_http_status", w.review.httpStatus))
+		}
+	}
 	add("model", w.model)
 	add("upstream", w.upstream)
 	if w.forwarded {

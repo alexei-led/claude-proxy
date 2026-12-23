@@ -14,6 +14,8 @@ import (
 )
 
 const reviewTestRequest = `{"model":%q,"max_tokens":512,"stream":%t,"system":"not for classifier","messages":[{"role":"user","content":"Read the project notes"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"live_cwd":"/tmp/project"}}]}`
+const reviewTestTool = "ReadNotes"
+const reviewTestContext = `{"v":1}`
 const reviewTestInput = `{"file_path":"notes.txt"}`
 const (
 	reviewOtherBeta    = "some-other-beta"
@@ -156,7 +158,7 @@ func checkClassifierEvidence(t *testing.T, state []byte) {
 		Calls []reviewCall `json:"proposed_tool_calls"`
 	}
 	if err := json.Unmarshal(state, &input); err != nil || len(input.Calls) != 1 ||
-		input.Calls[0].ID != "call_review" || input.Calls[0].Name != "ReadNotes" ||
+		input.Calls[0].ID != "call_review" || input.Calls[0].Name != reviewTestTool ||
 		string(input.Calls[0].Input) != reviewTestInput || !bytes.Contains(state, []byte("Read the project notes")) ||
 		bytes.Contains(state, []byte("not for classifier")) {
 		t.Errorf("classifier did not receive the intended context and exact tool call: %v", err)
@@ -259,6 +261,8 @@ func TestAutoModeFailsClosed(t *testing.T) {
 		{"missing ID", classifierTestReply(`{"another_call":"not_flagged"}`), http.StatusOK},
 		{"duplicate ID", classifierTestReply(`{"call_review":"flagged","call_review":"not_flagged"}`), http.StatusOK},
 		{"uncertain", classifierTestReply(`{"call_review":"uncertain"}`), http.StatusOK},
+		{"refusal", `{"choices":[{"message":{"refusal":"request refused","content":"{\"call_review\":\"not_flagged\"}"},"finish_reason":"stop"}]}`, http.StatusOK},
+		{"cut off", strings.Replace(classifierTestReply(`{"call_review":"not_flagged"}`), `"stop"`, `"length"`, 1), http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -278,8 +282,8 @@ func TestAutoModeFailsClosed(t *testing.T) {
 			}
 			transport := newTransport(1, classifierTimeout)
 			defer transport.CloseIdleConnections()
-			review := safeguardReview{target: target, transport: transport, context: json.RawMessage(`{"v":1}`)}
-			out, err := review.message(t.Context(), []byte(reviewTestMessage))
+			review := safeguardReview{target: target, transport: transport, context: json.RawMessage(reviewTestContext)}
+			out, err := review.message(t.Context(), []byte(reviewTestMessage), false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -356,9 +360,9 @@ func TestAutoModeRejectsAmbiguousRequest(t *testing.T) {
 func TestAutoModeTooManyCallsHaveNoPermissiveVerdict(t *testing.T) {
 	calls := make([]reviewCall, maxReviewCalls+1)
 	for i := range calls {
-		calls[i] = reviewCall{ID: fmt.Sprintf("call_%d", i), Name: "ReadNotes", Input: json.RawMessage(reviewTestInput)}
+		calls[i] = reviewCall{ID: fmt.Sprintf("call_%d", i), Name: reviewTestTool, Input: json.RawMessage(reviewTestInput)}
 	}
-	review := safeguardReview{}
+	review := reviewMustNotClassify(t)
 	results := review.results(t.Context(), calls)
 	if len(results) != 1 || len(results[0].Status.ToolUses) != len(calls) {
 		t.Fatalf("expected an explicit unavailable verdict for each call")
@@ -406,7 +410,7 @@ func TestAutoModeToolCallsRemainIsolated(t *testing.T) {
 	}
 	transport := newTransport(1, classifierTimeout)
 	defer transport.CloseIdleConnections()
-	review := safeguardReview{target: target, transport: transport, context: json.RawMessage(`{"v":1}`)}
+	review := safeguardReview{target: target, transport: transport, context: json.RawMessage(reviewTestContext)}
 	frame := func(name, data string) string { return "event: " + name + "\ndata: " + data + "\n\n" }
 	input := frame("message_start", `{"type":"message_start","message":{"content":[]}}`) +
 		frame("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_a","name":"Bash","input":{}}}`) +
@@ -441,13 +445,34 @@ func TestAutoModeToolCallsRemainIsolated(t *testing.T) {
 }
 
 func TestAutoModeTruncatedToolCall(t *testing.T) {
-	review := &safeguardReview{}
+	review := reviewMustNotClassify(t)
 	message := strings.Replace(reviewTestMessage, `"tool_use","usage"`, `"max_tokens","usage"`, 1)
-	out, err := review.message(t.Context(), []byte(message))
+	out, err := review.message(t.Context(), []byte(message), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertReviewVerdict(t, out, false, reviewStatusUnavailable)
+	input := strings.ReplaceAll(reviewedTestStream(false), "\r\n", "\n")
+	input = strings.Replace(input, `"stop_reason":"tool_use"`, `"stop_reason":"max_tokens"`, 1)
+	out, err = review.stream().chunk(t.Context(), []byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertReviewVerdict(t, out, true, reviewStatusUnavailable)
+}
+
+func reviewMustNotClassify(t *testing.T) *safeguardReview {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("classifier received an ineligible batch")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	target, err := compileClassifier("", &classifierConfig{URL: server.URL + "/v1/chat/completions", Model: reviewModel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &safeguardReview{target: target, transport: server.Client().Transport, context: json.RawMessage(reviewTestContext)}
 }
 
 func TestAutoModeUnknownEventFailsClosed(t *testing.T) {

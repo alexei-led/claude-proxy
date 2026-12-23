@@ -494,9 +494,6 @@ func validateConfigJSON(body []byte) error {
 				return errors.New("auto_mode_classifier.api must name a protocol")
 			}
 		}
-		if threshold, exists := classifier["threshold"]; exists && threshold == nil {
-			return errors.New("auto_mode_classifier.threshold must be a number")
-		}
 	}
 	upstreams, ok := root["upstreams"].(map[string]any)
 	if !ok {

@@ -117,7 +117,11 @@ func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy 
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if summary, ok := w.(*responseSummary); ok && r.Context().Err() == nil {
-				summary.failureOrigin, summary.failureCause = failureTransport, transportCause(err)
+				if errors.Is(err, errSafeguardProtocol) {
+					summary.failureOrigin, summary.failureCause = failureProvider, reviewInvalidProtocol
+				} else {
+					summary.failureOrigin, summary.failureCause = failureTransport, transportCause(err)
+				}
 			}
 			status := http.StatusBadGateway
 			var networkError net.Error

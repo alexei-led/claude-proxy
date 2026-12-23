@@ -87,7 +87,7 @@ There is no plugin interface or general routing framework.
 
 Model-router selects a native ID and effort.
 Claude Code constructs the request.
-The proxy reads enough JSON to select an upstream, then forwards the original bytes.
+The proxy reads enough JSON to select an upstream. It forwards the original bytes unless a documented transformation applies. On an opted-in Auto Mode route it consumes the review request and checks the response separately.
 On server-key and `none` routes it removes `pattern` keywords from tool input schemas.
 Third-party providers validate those regexes in other dialects and reject the whole request;
 DeepSeek fails on Claude Code's `^[^\0]*$`. Native-only OAuth traffic stays byte-exact,

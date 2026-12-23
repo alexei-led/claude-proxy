@@ -286,6 +286,12 @@ A local smoke run used the built binary and a fake provider on loopback with dum
 - Codex misses: a 60-day transcript analysis found that continuation misses on `gpt-6.2-sol` (13.6% of main requests) stopped after the v0.6.5 conversation cache key: no misses in about 1,200 later main requests per GPT model. The opt-in `cache_diagnostics` record classifies any misses that remain.
 - Codex prewarm: on 2026-12-16, with the user's approval, one request through `~/.codex` to `gpt-6.1-terra` with `prompt_cache_options: {"prewarm": true}` returned HTTP 400 `invalid_parameter`: "prompt_cache_options is not supported on this model". The relay does not send the option. The planned second request was not sent.
 
+## Auto Mode tool review
+
+Local tests cover native JSON and SSE replies, translated tool calls, and unchanged upstream review on non-opted-in routes. Fake classifiers cover the Chat Completions, direct and wrapped System One, and OpenAI Decisions wire formats. Rejected IDs, malformed probabilities or SSE, refusals, partial tool input, and omitted user instructions do not produce permissive verdicts.
+
+On 2026-12-23, Claude Code 2.1.357 in `auto` mode used a source build through the personal Codex route to `gpt-6-luna`. It called Read on a synthetic file and returned the marker. The local System One endpoint received **zero** requests. This verifies the Codex tool loop, not that Claude Code requested or honored server review. The Codex credential was unchanged. Jev, Clef, Valar and OpenAI Decisions were not contacted through the relay. A client-observed allow and deny for a call that requires server review remain open acceptance checks.
+
 ## OAuth usage for v0.7.1
 
 - Before the fix, a route test with a fake upstream that compresses on request reproduced the gap: on an `oauth_passthrough` route a client `Accept-Encoding: gzip` produced a gzip response and a record without tokens. `Accept-Encoding: identity` produced the tokens.
