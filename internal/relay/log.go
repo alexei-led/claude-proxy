@@ -35,7 +35,7 @@ const (
 
 var logLevels = map[string]slog.Level{
 	"trace": LevelTrace, "debug": slog.LevelDebug, "info": slog.LevelInfo,
-	"warn": slog.LevelWarn, "error": slog.LevelError,
+	"warn": slog.LevelWarn, eventError: slog.LevelError,
 }
 
 func parseLogLevel(name string) (slog.Level, error) {

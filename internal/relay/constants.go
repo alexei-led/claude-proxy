@@ -1,6 +1,14 @@
 package relay
 
 const (
+	mediaJSON         = "application/json"
+	mediaSSE          = "text/event-stream"
+	roleUser          = "user"
+	roleAssistant     = "assistant"
+	eventMessageStart = "message_start"
+	eventMessageDelta = "message_delta"
+	responseMessage   = "message"
+
 	personalProfile     = "personal"
 	workProfile         = "work"
 	modelsPath          = "/v1/models"

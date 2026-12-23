@@ -2,6 +2,8 @@
 
 Use **your ChatGPT subscription for GPT and your Claude subscription for Claude** in the same Claude Code session. Multiple agents can share one local broker. Choose a model yourself or let [claude-model-router](https://github.com/alexei-led/claude-router) pick one each turn.
 
+For mixed Valar, DeepSeek, Z.ai, and Codex profiles, the proxy can [review Claude Code Auto Mode tool calls](docs/configuration.md#auto-mode-tool-review) with a separate classifier endpoint. No LiteLLM required.
+
 ## Start with your ChatGPT subscription
 
 1. Sign in once on the machine that runs the broker. Open the printed URL and approve plan usage for `claude-proxy`.

@@ -606,7 +606,7 @@ func TestCredentialUnavailableIsNotLocalBusy(t *testing.T) {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 	records := jsonRecords(t, &logs, "request")
-	if len(records) != 1 || records[0]["outcome"] != outcomeAuthFailure || records[0]["failure_origin"] != "credential" || records[0]["failure_cause"] != "unavailable" {
+	if len(records) != 1 || records[0]["outcome"] != outcomeAuthFailure || records[0]["failure_origin"] != "credential" || records[0]["failure_cause"] != reviewStatusUnavailable {
 		t.Fatalf("records=%v", records)
 	}
 	routes := server.Stats().Routes

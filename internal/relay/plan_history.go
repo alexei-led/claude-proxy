@@ -116,7 +116,7 @@ func editPlanMessage(message json.RawMessage, prefix string) (json.RawMessage, b
 	var kind struct {
 		Role string `json:"role"`
 	}
-	if json.Unmarshal(message, &kind) != nil || kind.Role != "assistant" {
+	if json.Unmarshal(message, &kind) != nil || kind.Role != roleAssistant {
 		return message, false
 	}
 	var empty bool

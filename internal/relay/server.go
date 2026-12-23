@@ -31,22 +31,23 @@ const statusClientClosed = 499
 
 // Server owns one profile's immutable routes and bounded transport.
 type Server struct {
-	config            *Config
-	logger            *slog.Logger
-	transport         *http.Transport
-	proxies           map[*url.URL]*httputil.ReverseProxy
-	slots             chan struct{}
-	hasPlan           bool
-	lifecycle         sync.Mutex
-	draining          bool
-	lastRequestDone   time.Time
-	registeredClients int
-	trackingUncertain bool
-	catalog           []byte
-	stats             *stats
-	cacheSalt         string
-	cacheDiag         *cacheDiagnostics // nil unless runtime.cache_diagnostics is set
-	marks             *returnMarks
+	classifierTransport *http.Transport
+	config              *Config
+	logger              *slog.Logger
+	transport           *http.Transport
+	proxies             map[*url.URL]*httputil.ReverseProxy
+	slots               chan struct{}
+	hasPlan             bool
+	lifecycle           sync.Mutex
+	draining            bool
+	lastRequestDone     time.Time
+	registeredClients   int
+	trackingUncertain   bool
+	catalog             []byte
+	stats               *stats
+	cacheSalt           string
+	cacheDiag           *cacheDiagnostics // nil unless runtime.cache_diagnostics is set
+	marks               *returnMarks
 	// streamIdle is streamIdleTimeout; tests shorten it.
 	streamIdle time.Duration
 	// statsEvery is how often a traffic summary is logged; tests shorten it.
@@ -60,6 +61,11 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 		proxies: make(map[*url.URL]*httputil.ReverseProxy), slots: make(chan struct{}, config.MaxInflight()),
 		catalog: catalog(config), stats: newStats(time.Now()), statsEvery: statsInterval, cacheSalt: rand.Text(),
 		marks: newReturnMarks(), streamIdle: streamIdleTimeout,
+	}
+	if config.classifier != nil {
+		// A classified stream can hold a generation connection while it waits
+		// for a verdict, even when both endpoints use the same host.
+		server.classifierTransport = newTransport(config.MaxInflight(), classifierTimeout)
 	}
 	if config.cacheDiag {
 		server.cacheDiag = newCacheDiagnostics()
@@ -114,7 +120,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if kind == kindModels {
-		summary.Header().Set("Content-Type", "application/json")
+		summary.Header().Set("Content-Type", mediaJSON)
 		summary.Header().Set("Cache-Control", "no-store")
 		_, _ = summary.Write(s.catalog)
 		return
@@ -227,6 +233,13 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 		localError(w, http.StatusNotFound)
 		return
 	}
+	if kind == kindMessages && entry.autoMode {
+		body, err = s.prepareSafeguards(w, r, body)
+		if err != nil {
+			localError(w, http.StatusBadRequest)
+			return
+		}
+	}
 	if kind == kindMessages {
 		w.returnMark = s.marks.track(id, metadata, r.Header)
 	}
@@ -279,7 +292,7 @@ func jsonRequest(r *http.Request) bool {
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	encoding := r.Header.Get("Content-Encoding")
-	return err == nil && media == "application/json" && (encoding == "" || strings.EqualFold(encoding, "identity"))
+	return err == nil && media == mediaJSON && (encoding == "" || strings.EqualFold(encoding, "identity"))
 }
 
 func pathKind(r *http.Request) string {

@@ -56,6 +56,7 @@ The parser rejects null values, extra JSON values and unsupported versions.
 | `router_provider`   | No       | Router profile name the child selects; `model-proxy` by default          |
 | `upstreams`         | Yes      | Nonempty object of named upstreams                                       |
 | `models`            | Yes      | Nonempty object of exact native model IDs                                |
+| `auto_mode_classifier` | No    | Dedicated model endpoint for [Auto Mode tool review](#auto-mode-tool-review) |
 | `runtime`           | No       | Idle timeout, concurrency, header wait, log level and fixed managed mode |
 
 ### Router profile selection
@@ -123,6 +124,49 @@ Control messages contain process and generation metadata and traffic counts, nev
 Listener hostnames, wildcard addresses and leading-zero ports are invalid.
 Each profile needs its own listener, token and provider keys.
 No environment interpolation, inline secrets or shell commands are supported.
+
+### Auto Mode tool review
+
+Enable this only on models whose upstream does not provide Claude Code's server-side verdicts. The proxy makes a separate safety inference request for those models. The coding model still uses its original upstream and credentials. Leave `auto_mode` unset on Claude routes that return their own verdicts.
+
+For example, merge these fields into an existing profile; keep its other model fields and use exact model IDs from that profile:
+
+```json
+{
+  "auto_mode_classifier": {
+    "url": "http://127.0.0.1:8080/v1/chat/completions",
+    "model": "local-safety-model"
+  },
+  "models": {
+    "valar-model-id": { "upstream": "valar", "auto_mode": true },
+    "deepseek-flash": { "upstream": "deepseek", "auto_mode": true },
+    "glm-model-id": { "upstream": "zai", "auto_mode": true },
+    "gpt-model-id": { "upstream": "codex", "auto_mode": true },
+    "claude-model-id": { "upstream": "anthropic" }
+  }
+}
+```
+
+- `api`: Wire protocol. Defaults to `chat-completions` for existing profiles. Set `system-one` or `openai-decisions` explicitly for a Decisions API.
+- `url`: Complete endpoint for the selected protocol. The same [endpoint restrictions](#upstreams) apply; use HTTPS for remote endpoints and a literal loopback address for local HTTP. The proxy does not infer the protocol from this URL or interpolate variables in it.
+- `model`: Exact model selector accepted by that endpoint.
+- `threshold`: Decisions APIs only. Minimum reported probability for `not_flagged`, inclusive. Defaults to `0.9`; valid values are greater than `0.5` and at most `1`. Below the threshold, a safe choice becomes unavailable; `flagged` is not subject to this threshold. This is a policy setting, not a guarantee of safety or calibration.
+- `key_file`: Optional dedicated Bearer key file, relative to the profile or absolute. A local endpoint can omit it. The proxy never reuses the generation credential or follows classifier redirects.
+- `models.<id>.auto_mode`: Opts that model into this profile's classifier. Defaults to off. It works on native Messages routes and on `codex_oauth` and `chatgpt_plan` routes.
+
+| `api` | Endpoint and model examples |
+| --- | --- |
+| `chat-completions` | A compatible `/v1/chat/completions` endpoint, such as the local example above. The model returns one non-streaming choice with `finish_reason: "stop"` and an ID-to-verdict JSON object in `message.content`. |
+| `system-one` | [TypeSafe Jev](https://docs.typesafe.ai/primitives/choice.md): `https://api.typesafe.ai/v1/systemone`, `jev-1.16.0`. [Cloudflare Clef 2](https://developers.cloudflare.com/workers-ai/models/clef-2/): `https://api.cloudflare.com/client/v4/accounts/<account-id>/ai/run/@cf/cloudflare/clef-2`, `clef-2`; for Clef Flash use `@cf/cloudflare/clef-flash` in the path and `clef-flash` as the model. [Valar](https://docs.valarhq.ai/api-reference/decisions-api/create-a-decision): `https://api.valarhq.ai/v1/decisions`, `joey-1` or `elephant-1`. A local System One-compatible endpoint can use this protocol too. |
+| `openai-decisions` | [OpenAI Decisions](https://platform.openai.com/docs/guides/decisions): `https://api.openai.com/v1/decisions`, `gpt-6-luna`. This is not Chat Completions or the Responses API. |
+
+For Decisions APIs, one request carries shared evidence and one named choice per proposed call. The relay binds answers by its own question IDs, not response order. Each answer must include exactly the three requested labels with finite probabilities in `[0, 1]`, summing to 1 within 0.001 for rounding, and select a highest-probability label. Missing, duplicate or unknown IDs, invalid probabilities, or a refusal make the whole batch unavailable. A valid `uncertain` or below-threshold `not_flagged` makes only that call unavailable. No other classifier is tried on failure.
+
+Use Claude Code v2.1.345 or later. For a test session, set `CLAUDE_CODE_AUTO_MODE_SERVER=1` in the client's environment and start it with `--permission-mode auto`. Send a prompt that needs a tool call, then check **Auto mode server** under `/status`. Check both a known-safe action and a denied action; an enabled status alone does not prove the classifier is working correctly.
+
+The proxy handles the `dangerous-tool-use-2026-09-03` beta with version 1 classifier context. It passes through ordinary requests, makes no classifier call on a reply without tool calls, and waits up to 20 seconds for one check per tool-calling reply. Timeout, refusal, malformed results, and incomplete or ambiguous tool calls do not produce a permissive verdict. This adapter is not Anthropic's classifier, is not a sandbox, and does not implement Anthropic's natural-language policy override semantics.
+
+**Data boundary:** The classifier sees proposed tool arguments, the agent environment from Claude Code, and excerpts of conversation and tool results. These can contain paths, code and secrets. Hosted classifiers may impose smaller context limits or silently truncate text; the relay cannot attest what the provider evaluated. Use a classifier approved for the whole profile, use a separate configuration for work and personal data, and keep Claude Code permission rules and sandboxing in place. If no endpoint is approved, use a different Claude Code permission mode.
 
 ### Upstreams
 

@@ -222,8 +222,8 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 		return
 	}
 	req.ContentLength = int64(len(converted))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Content-Type", mediaJSON)
+	req.Header.Set("Accept", mediaSSE)
 	req.Header.Set("Authorization", "Bearer "+access.Token)
 	setCodexHeaders(req, codex, cacheKey)
 	if id != route.upstreamModel {
@@ -251,7 +251,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	contentType := resp.Header.Get("Content-Type")
 	if route.upstream.mode != codexMode || contentType != "" {
 		media, _, mediaErr := mime.ParseMediaType(contentType)
-		if mediaErr != nil || media != "text/event-stream" {
+		if mediaErr != nil || media != mediaSSE {
 			w.failureOrigin, w.failureCause = failureProvider, "invalid_content_type"
 			planError(w, http.StatusBadGateway)
 			return
@@ -304,7 +304,7 @@ func planErrorBodyText(status int, message string) []byte {
 			message = "ChatGPT plan service is temporarily unavailable."
 		}
 	}
-	out, _ := json.Marshal(map[string]any{"type": eventError, eventError: map[string]string{"type": kind, "message": message}})
+	out, _ := json.Marshal(map[string]any{"type": eventError, eventError: map[string]string{"type": kind, responseMessage: message}})
 	return out
 }
 
@@ -314,7 +314,7 @@ func planError(w *responseSummary, status int) {
 
 func planErrorText(w *responseSummary, status int, message string) {
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", mediaJSON)
 	w.WriteHeader(status)
 	_, _ = w.Write(planErrorBodyText(status, message))
 }
@@ -408,6 +408,10 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 	scanner := bufio.NewScanner(io.LimitReader(src, maxPlanStreamBytes))
 	scanner.Buffer(make([]byte, 4096), maxBodyBytes)
 	var state any
+	var review *reviewedStream
+	if stream && w.review != nil {
+		review = w.review.stream()
+	}
 	history := planStreamHistory{prefix: prefix, alias: w.planAlias}
 	var data bytes.Buffer
 	var created string
@@ -451,14 +455,13 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 				return errors.New("missing response.created")
 			}
 			chunks := builtin.Registry().TranslateStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, append([]byte("data: "), event...), &state)
-			for _, chunk := range chunks {
-				if len(chunk) > 0 {
-					held = append(held, history.mark(chunk, w)...)
-				}
+			held, err = planStreamChunks(ctx, w, &history, review, held, chunks)
+			if err != nil {
+				return err
 			}
 			if len(held) > 0 && !planPreamble(h.Type) {
 				if w.status == 0 {
-					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("Content-Type", mediaSSE)
 				}
 				if _, err = w.Write(held); err != nil {
 					return err
@@ -470,17 +473,44 @@ func writePlanEvents(ctx context.Context, w *responseSummary, src io.Reader, mod
 			}
 		} else if done {
 			out := builtin.Registry().TranslateNonStream(ctx, translator.FormatCodex, translator.FormatClaude, model, original, converted, event, &state)
-			if len(out) == 0 {
-				return errors.New("empty translated response")
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, err = w.Write(history.message(markPlanJSON(out, prefix), w))
-			return err
+			return writePlanMessage(ctx, w, &history, out, prefix)
 		}
 		if done {
-			return nil
+			return review.complete()
 		}
 	}
+}
+
+func planStreamChunks(ctx context.Context, w *responseSummary, history *planStreamHistory, review *reviewedStream, held []byte, chunks [][]byte) ([]byte, error) {
+	for _, chunk := range chunks {
+		chunk = history.mark(chunk, w)
+		if review != nil {
+			next, err := review.chunk(ctx, chunk)
+			if err != nil {
+				return nil, err
+			}
+			chunk = next
+		}
+		held = append(held, chunk...)
+	}
+	return held, nil
+}
+
+func writePlanMessage(ctx context.Context, w *responseSummary, history *planStreamHistory, out []byte, prefix string) error {
+	if len(out) == 0 {
+		return errors.New("empty translated response")
+	}
+	out = history.message(markPlanJSON(out, prefix), w)
+	if w.review != nil {
+		next, err := w.review.message(ctx, out)
+		if err != nil {
+			return err
+		}
+		out = next
+	}
+	w.Header().Set("Content-Type", mediaJSON)
+	_, err := w.Write(out)
+	return err
 }
 
 // planPreamble reports whether an event comes before any model output.

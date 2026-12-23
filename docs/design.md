@@ -13,10 +13,10 @@ See [verification](verification.md) for evidence and open acceptance gates.
 | ID  | Constraint                                                                                                      |
 | --- | --------------------------------------------------------------------------------------------------------------- |
 | D1  | One Go binary with an embedded translator for explicit ChatGPT plan routes (`chatgpt_plan`, `codex_oauth`)      |
-| D2  | Native passthrough by default; translation only on explicit ChatGPT plan routes                                 |
+| D2  | Native passthrough by default; explicit ChatGPT translation and per-model tool review are opt-in                                 |
 | D3  | Separate processes, listeners and credentials for personal/work native routes                                   |
 | D4  | Explicit destinations only, with no shared credential pool or account switching                                 |
-| D5  | Model metadata, classifier calls and routing policy stay in model-router                                        |
+| D5  | Model metadata, model-selection classification and routing policy stay in model-router                                        |
 | D6  | Exact model IDs on native routes; only plan routes may map an ID (`upstream_model`)                             |
 | D7  | No provider fallback; optional retry only of 503/529 answers and failed dials                                   |
 | D8  | Loopback listener and a separate local access token                                                             |
@@ -160,7 +160,7 @@ and [gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol).
 These sources do not replace live acceptance for the installed client version.
 
 The integration guide records provider-file selection and discovery limits.
-Classifier protocols remain outside this proxy.
+Model-router's classifier chooses a model. The proxy's optional [Auto Mode review](configuration.md#auto-mode-tool-review) instead evaluates tool calls on the final Messages response, including after Codex translation. The relay sends these calls and bounded context to a dedicated Chat Completions, System One, or OpenAI Decisions endpoint in the same profile. Decisions responses must match the full batch’s question IDs and pass probability validation; only a safe choice at or above the configured threshold can produce a permissive verdict. Native Claude routes can continue to pass upstream verdicts through untouched.
 Its optional development validator imports the trusted router source, not a runtime dependency.
 
 ## Risks

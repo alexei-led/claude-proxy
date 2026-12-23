@@ -9,6 +9,7 @@ import (
 // responseSummary records what the access log and stats need about one
 // request, filters credential headers, and stamps the relay ID. The body is forwarded.
 type responseSummary struct {
+	review *safeguardReview
 	http.ResponseWriter
 	start             time.Time
 	relayID           string
@@ -110,7 +111,7 @@ func localError(w http.ResponseWriter, status int) {
 	if summary, ok := w.(*responseSummary); ok {
 		summary.category = kind
 	}
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", mediaJSON)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(struct {
@@ -119,7 +120,7 @@ func localError(w http.ResponseWriter, status int) {
 			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"error"`
-	}{Type: "error", Error: struct {
+	}{Type: eventError, Error: struct {
 		Type    string `json:"type"`
 		Message string `json:"message"`
 	}{Type: kind, Message: message}})
