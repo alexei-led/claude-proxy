@@ -178,7 +178,7 @@ func (s *Server) prepareSafeguards(w *responseSummary, r *http.Request, body []b
 	if !attachReview {
 		return encodeObject(kept), nil
 	}
-	transcript, lostIntent, err := reviewHistory(history, false)
+	transcript, lostIntent, err := reviewHistory(history, "")
 	if err != nil {
 		return nil, errSafeguardProtocol
 	}
@@ -187,16 +187,16 @@ func (s *Server) prepareSafeguards(w *responseSummary, r *http.Request, body []b
 	return encodeObject(kept), nil
 }
 
-// refreshPlanHistory must run after rewritePlanHistory has filtered foreign
-// signatures and unwrapped the matching route's replayable commentary marker.
-func (r *safeguardReview) refreshPlanHistory(body []byte) error {
+// refreshPlanHistory inspects the original history and uses the same scope as
+// rewritePlanHistory. A foreign commentary block must not disappear silently.
+func (r *safeguardReview) refreshPlanHistory(body []byte, prefix string) error {
 	fields, ok := objectMembers(body)
 	if !ok {
 		return errSafeguardProtocol
 	}
 	for _, field := range fields {
 		if field.key == kindMessages {
-			history, limited, err := reviewHistory(field.value, true)
+			history, limited, err := reviewHistory(field.value, prefix)
 			r.history = history
 			r.limited = limited || len(r.context) > maxReviewContext
 			return err
@@ -231,7 +231,7 @@ type positionedBlock struct {
 	block          reviewBlock
 }
 
-func reviewHistory(raw json.RawMessage, plan bool) ([]reviewMessage, bool, error) {
+func reviewHistory(raw json.RawMessage, prefix string) ([]reviewMessage, bool, error) {
 	var messages []struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
@@ -255,7 +255,7 @@ func reviewHistory(raw json.RawMessage, plan bool) ([]reviewMessage, bool, error
 			return nil, false, errSafeguardProtocol
 		}
 		for j, block := range blocks {
-			data, required, complete := links.classify(message.Role, block, plan)
+			data, required, complete := links.classify(message.Role, block, prefix)
 			lostIntent = lostIntent || !complete
 			if data == "" {
 				continue
@@ -322,7 +322,7 @@ type historyLinks struct {
 	pending   int
 }
 
-func (l *historyLinks) classify(role string, b reviewHistoryBlock, plan bool) (data string, required, complete bool) {
+func (l *historyLinks) classify(role string, b reviewHistoryBlock, prefix string) (data string, required, complete bool) {
 	if role == roleUser || role == reviewSystemRole {
 		switch b.Type {
 		case reviewTextBlock:
@@ -359,7 +359,10 @@ func (l *historyLinks) classify(role string, b reviewHistoryBlock, plan bool) (d
 	case thinkingBlock:
 		// The pinned CLIProxyAPI translator replays marker-signed Codex
 		// commentary as assistant dialogue, not as private reasoning.
-		if plan && b.Signature == codexCommentaryMarker {
+		if scope, commentary := commentarySignatureScope(b.Signature); commentary {
+			if prefix == "" || (scope != "" && scope != prefix) {
+				return "", false, false
+			}
 			return b.Thinking, false, true
 		}
 		return "", false, true
@@ -368,6 +371,21 @@ func (l *historyLinks) classify(role string, b reviewHistoryBlock, plan bool) (d
 	default:
 		return "", false, false
 	}
+}
+
+func commentarySignatureScope(signature string) (string, bool) {
+	if signature == codexCommentaryMarker {
+		return "", true
+	}
+	if signature == planSignaturePrefix+codexCommentaryMarker {
+		return planSignaturePrefix, true
+	}
+	value, wrapped := strings.CutPrefix(signature, planScopedPrefix)
+	scope, marker, separated := strings.Cut(value, ":")
+	if wrapped && separated && marker == codexCommentaryMarker {
+		return planScopedPrefix + scope + ":", true
+	}
+	return "", false
 }
 
 func readableToolResult(raw json.RawMessage) bool {
