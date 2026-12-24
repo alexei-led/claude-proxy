@@ -111,7 +111,7 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	if w.expected {
 		level = LevelTrace
 	}
-	if w.review != nil && w.review.failure != "" {
+	if w.review != nil && w.review.failure != "" && result != outcomeClientClosed {
 		level = slog.LevelWarn
 	}
 	detailed := true

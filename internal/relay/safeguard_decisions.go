@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
-	"math"
 	"strconv"
 )
 
@@ -203,7 +202,7 @@ func decisionWinnerProbability(a decisionAnswer, api classifierAPI) (float64, bo
 		}
 		sum += *v
 	}
-	return *winner, math.Abs(sum-1) <= decisionSumTolerance
+	return *winner, sum >= 1-decisionSumTolerance && sum <= 1+decisionSumTolerance
 }
 
 func (t *classifierTarget) parseDecisionReply(raw []byte, calls []reviewCall) (map[string]string, string) {

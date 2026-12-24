@@ -32,7 +32,7 @@ func TestAutoModeRequestReviewBoundary(t *testing.T) {
 		{"full evidence", safeguardBeta, userText, reviewTestContext, false, false},
 		{"large environment", safeguardBeta, userText, fmt.Sprintf(rawContext, strings.Repeat("x", maxReviewContext)), false, true},
 		{"long user block", safeguardBeta, strings.Repeat("Read notes. ", 350), reviewTestContext, false, false},
-		{"overflowing user history", safeguardBeta, strings.Repeat("x", maxReviewHistory), reviewTestContext, false, true},
+		{"overflowing user history", safeguardBeta, strings.Repeat("x", maxReviewIntent), reviewTestContext, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":%s}]}`, testModel, tc.history, tc.data)
@@ -64,15 +64,29 @@ func TestAutoModeRequestReviewBoundary(t *testing.T) {
 }
 
 func TestAutoModeTokenCountDoesNotForwardReview(t *testing.T) {
-	server := newTestRelay(t, testConfig(t))
-	body := fmt.Sprintf(reviewTestRequest, testModel, false)
-	r := request(http.MethodPost, messagesPath+"/count_tokens", body)
-	r.Header.Set("Anthropic-Beta", reviewOtherBeta+", "+safeguardBeta)
-	summary := &responseSummary{}
-	got, err := server.prepareSafeguards(summary, r, []byte(body), false)
-	if err != nil || summary.review != nil || strings.Contains(string(got), "classifier_context") ||
-		r.Header.Get("Anthropic-Beta") != reviewOtherBeta {
-		t.Fatalf("token count did not isolate review context: %v", err)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || strings.Contains(string(body), "classifier_context") ||
+			r.Header.Get("Anthropic-Beta") != reviewOtherBeta {
+			t.Errorf("token count did not isolate review context: %v", err)
+		}
+		_, _ = io.WriteString(w, `{"input_tokens":1}`)
+	}))
+	defer upstream.Close()
+	cfg := testConfig(t)
+	configureUpstream(t, cfg, upstream.URL, authBearer, true)
+	cfg.classifier = reviewMustNotClassify(t).target
+	m := cfg.models[testModel]
+	m.autoMode = true
+	cfg.models[testModel] = m
+	server := newTestRelay(t, cfg)
+	t.Cleanup(server.closeIdleConnections)
+	r := autoModeRequest(fmt.Sprintf(reviewTestRequest, testModel, false))
+	r.URL.Path = countTokensPath
+	out := httptest.NewRecorder()
+	server.ServeHTTP(out, r)
+	if out.Code != http.StatusOK {
+		t.Fatalf("token count failed with %d", out.Code)
 	}
 }
 
@@ -92,6 +106,29 @@ func TestAutoModeHistoryPreservesOlderUserText(t *testing.T) {
 	}
 	if !strings.Contains(history[len(history)-1].Content[0].Data, "fixture-59") {
 		t.Fatal("recent tool evidence not preferred")
+	}
+}
+
+func TestAutoModeHistoryKeepsSystemRestrictions(t *testing.T) {
+	first := strings.Repeat("Read fixture notes. ", 1500)
+	const followup = "The user added a restriction: leave the appendix unchanged."
+	raw := fmt.Sprintf(`[{"role":"user","content":%q},{"role":"assistant","content":[{"type":"text","text":"Reading"}]},{"role":"system","content":[{"type":"text","text":%q}]}]`, first, followup)
+	history, limited, err := reviewHistory(json.RawMessage(raw))
+	if err != nil || limited || len(history) != 3 || history[0].Content[0].Data != first ||
+		history[2].Role != reviewSystemRole || history[2].Content[0].Data != followup {
+		t.Fatal("history lost a long prompt or mid-conversation restriction")
+	}
+}
+
+func TestAutoModeHistoryUnsupportedInputStaysUnavailable(t *testing.T) {
+	for _, raw := range []string{
+		`[{"role":"user","content":[{"type":"image"}]}]`,
+		`[{"role":"system","content":[{"type":"document"}]}]`,
+		`[{"role":"unknown","content":"unrecognized"}]`,
+	} {
+		if _, limited, err := reviewHistory(json.RawMessage(raw)); err != nil || !limited {
+			t.Fatalf("unsupported input must not permit a decision: %v", err)
+		}
 	}
 }
 
@@ -127,6 +164,17 @@ func TestAutoModeSSEEventSyntax(t *testing.T) {
 		if _, err := review.chunk(t.Context(), []byte(frame)); !errors.Is(err, errSafeguardProtocol) {
 			t.Fatal("accepted non-canonical SSE syntax")
 		}
+	}
+}
+
+func TestAutoModeStreamAllowsProviderSideToolResults(t *testing.T) {
+	base := strings.ReplaceAll(reviewedTestStream(false), "\r\n", "\n")
+	data := strings.Replace(base, `"type":"tool_use","id":`, `"type":"server_tool_use","id":`, 1)
+	data = strings.Replace(data, `"stop_reason":"tool_use"`, `"stop_reason":"end_turn"`, 1)
+	review := reviewMustNotClassify(t)
+	output, err := review.stream().chunk(t.Context(), []byte(data))
+	if err != nil || !strings.Contains(string(output), `"tool_uses":{}`) {
+		t.Fatalf("provider-side tool was treated as a client action: %v", err)
 	}
 }
 

@@ -126,7 +126,7 @@ A retry happens before any response byte reaches the client, so a stream is neve
 Attempts are capped at 5 with jittered exponential backoff of at most 4 seconds per step. A `Retry-After` of more than 4 seconds is passed to the client unchanged. Claude Code retries too, so the relay budget stays small. Backoff stops when the client hangs up.
 There is no fallback to another model or provider.
 
-A response body is never accumulated as a full stream.
+The relay does not buffer a full stream. For Auto Mode, it buffers a native JSON reply up to 4 MiB, or holds the final SSE delta and bounded tool arguments until review completes.
 After response commitment, a transport error ends the connection.
 An upstream body that sends no bytes for 10 minutes is aborted. Each read restarts the wait, so a long stream is not cut. One blocked write to the client has the same limit.
 Native forwarding preserves transport failures. The ChatGPT adapter translates explicit upstream failure events to Anthropic errors and treats premature EOF as a broken stream.

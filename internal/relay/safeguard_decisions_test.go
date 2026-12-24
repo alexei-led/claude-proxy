@@ -195,6 +195,7 @@ func TestDecisionBatchBindingAndThreshold(t *testing.T) {
 	}{
 		{"exact threshold", `[{"value":"not_flagged","probability":0.95},{"value":"flagged","probability":0.03},{"value":"uncertain","probability":0.02}]`, `{"not_flagged":0.95,"flagged":0.03,"uncertain":0.02}`, decisionSafe},
 		{"below threshold", `[{"value":"not_flagged","probability":0.94},{"value":"flagged","probability":0.04},{"value":"uncertain","probability":0.02}]`, `{"not_flagged":0.94,"flagged":0.04,"uncertain":0.02}`, decisionUnsure},
+		{"rounding at lower edge", `[{"value":"not_flagged","probability":0.98},{"value":"flagged","probability":0.01},{"value":"uncertain","probability":0.009}]`, `{"not_flagged":0.98,"flagged":0.01,"uncertain":0.009}`, decisionSafe},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bodies := map[classifierAPI]string{

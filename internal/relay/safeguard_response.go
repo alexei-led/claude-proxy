@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -129,7 +130,9 @@ func (b *reviewedBody) Read(out []byte) (int, error) {
 			b.pending, err = b.stream.frame(b.ctx, frame)
 		}
 		if err != nil {
-			b.stream.review.failure = reviewInvalidProtocol
+			if errors.Is(err, errSafeguardProtocol) && b.ctx.Err() == nil {
+				b.stream.review.failure = reviewInvalidProtocol
+			}
 			return 0, err
 		}
 	}
@@ -159,7 +162,7 @@ func readReviewFrame(scanner *bufio.Scanner) ([]byte, error) {
 
 type reviewedStream struct {
 	review            *safeguardReview
-	active            map[int]*streamedReviewCall
+	active            map[int]reviewBlockState
 	nextIndex         int
 	calls             []*streamedReviewCall
 	lastIndex         int
@@ -170,6 +173,11 @@ type reviewedStream struct {
 	started, finished bool
 }
 
+type reviewBlockState struct {
+	local      *streamedReviewCall
+	serverTool bool
+}
+
 type streamedReviewCall struct {
 	index   int
 	call    reviewCall
@@ -178,7 +186,7 @@ type streamedReviewCall struct {
 }
 
 func (r *safeguardReview) stream() *reviewedStream {
-	return &reviewedStream{review: r, active: make(map[int]*streamedReviewCall)}
+	return &reviewedStream{review: r, active: make(map[int]reviewBlockState)}
 }
 
 func (s *reviewedStream) complete() error {
@@ -295,10 +303,11 @@ func (s *reviewedStream) blockEvent(kind string, index int, block reviewContentB
 		}
 		s.nextIndex++
 		s.lastIndex = index
+		current.serverTool = block.Type == "server_tool_use"
 		if block.Type == toolUse {
-			current = &streamedReviewCall{index: index, call: reviewCall{ID: block.ID, Name: block.Name}}
-			s.appendArgs(current, block.Input, false)
-			s.calls = append(s.calls, current)
+			current.local = &streamedReviewCall{index: index, call: reviewCall{ID: block.ID, Name: block.Name}}
+			s.appendArgs(current.local, block.Input, false)
+			s.calls = append(s.calls, current.local)
 		}
 		s.active[index] = current
 	case "content_block_delta":
@@ -311,12 +320,16 @@ func (s *reviewedStream) blockEvent(kind string, index int, block reviewContentB
 		}
 		if deltaType == "input_json_delta" {
 			var part string
-			if current == nil || jsonv2.Unmarshal(delta["partial_json"], &part) != nil ||
+			if (current.local == nil && !current.serverTool) || jsonv2.Unmarshal(delta["partial_json"], &part) != nil ||
 				bytes.Equal(bytes.TrimSpace(delta["partial_json"]), []byte("null")) {
 				return false
 			}
-			s.appendArgs(current, []byte(part), true)
-		} else if current != nil {
+			// The generation provider already ran server-side tools. Their
+			// arguments do not belong to the client's proposed-call batch.
+			if current.local != nil {
+				s.appendArgs(current.local, []byte(part), true)
+			}
+		} else if current.local != nil {
 			return false
 		}
 	case "content_block_stop":

@@ -26,6 +26,7 @@ import (
 )
 
 const testInfoLevel = "INFO"
+const testWarnLevel = "WARN"
 
 func TestRequestOutcome(t *testing.T) {
 	cases := []struct {
@@ -316,7 +317,7 @@ func TestDefaultLevelOmitsRoutineSuccess(t *testing.T) {
 	roundTrip(t, local.Client(), networkRequest(t, local.URL, messagesPath, testBody))
 	local.Close()
 	records := jsonRecords(t, logs, "request")
-	if len(records) != 1 || records[0]["outcome"] != outcomeUpstreamErr || records[0]["level"] != "WARN" || records[0]["status"] != 429.0 {
+	if len(records) != 1 || records[0]["outcome"] != outcomeUpstreamErr || records[0]["level"] != testWarnLevel || records[0]["status"] != 429.0 {
 		t.Fatalf("records = %v", records)
 	}
 }
@@ -341,7 +342,7 @@ func TestBrokenStreamIsNotLoggedAsSuccess(t *testing.T) {
 	}
 	local.Close()
 	records := jsonRecords(t, logs, "request")
-	if len(records) != 1 || records[0]["outcome"] != outcomeBroken || records[0]["status"] != 200.0 || records[0]["level"] != "WARN" {
+	if len(records) != 1 || records[0]["outcome"] != outcomeBroken || records[0]["status"] != 200.0 || records[0]["level"] != testWarnLevel {
 		t.Fatalf("records = %v", records)
 	}
 	if relay.Stats().Routes[0].Outcomes[outcomeBroken] != 1 {
@@ -491,6 +492,21 @@ func TestRelayRequestIDAndInfoSuccess(t *testing.T) {
 		if _, ok := records[i]["request_bytes"]; ok {
 			t.Fatalf("detailed INFO record: %v", records[i])
 		}
+	}
+}
+
+func TestAutoModeReviewRecordsAtDefaultInfoLevel(t *testing.T) {
+	var logs bytes.Buffer
+	relay := NewServer(testConfig(t), slog.New(slog.NewJSONHandler(&logs, nil)))
+	w := &responseSummary{status: http.StatusOK, review: &safeguardReview{abstained: 1}}
+	relay.logRequest(t.Context(), w, http.MethodPost, kindMessages, outcomeOK, time.Second)
+	w.review = &safeguardReview{failure: "classifier_http_error", httpStatus: http.StatusUnauthorized}
+	relay.logRequest(t.Context(), w, http.MethodPost, kindMessages, outcomeOK, time.Second)
+	records := jsonRecords(t, &logs, "request")
+	if len(records) != 2 || records[0]["review_requested"] != true || records[0]["review_abstained"] != float64(1) ||
+		records[0]["level"] != testInfoLevel || records[1]["level"] != testWarnLevel ||
+		records[1]["classifier_http_status"] != float64(http.StatusUnauthorized) || records[1]["review_failure"] == nil {
+		t.Fatalf("missing review diagnostics: %v", records)
 	}
 }
 
