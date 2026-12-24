@@ -77,7 +77,7 @@ This section applies only to automatic model-router routing.
 The example retains model-router's default Jev classifier. Configure its existing plugin key before automatic routing, or select another classifier explicitly in this profile.
 Classifier overrides in another router profile do not carry over.
 No local classifier server is required. If you choose Ollama yourself, prepare its server and model separately.
-The proxy handles neither classifier requests nor classifier credentials.
+The proxy does not handle model-router classifier requests or credentials. For Claude Code permission checks on non-Claude routes, see [Auto Mode tool review](configuration.md#auto-mode-tool-review).
 
 ## 2. Select the profile
 

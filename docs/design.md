@@ -13,10 +13,10 @@ See [verification](verification.md) for evidence and open acceptance gates.
 | ID  | Constraint                                                                                                      |
 | --- | --------------------------------------------------------------------------------------------------------------- |
 | D1  | One Go binary with an embedded translator for explicit ChatGPT plan routes (`chatgpt_plan`, `codex_oauth`)      |
-| D2  | Native passthrough by default; translation only on explicit ChatGPT plan routes                                 |
+| D2  | Native passthrough by default; explicit ChatGPT translation and per-model tool review are opt-in                                 |
 | D3  | Separate processes, listeners and credentials for personal/work native routes                                   |
 | D4  | Explicit destinations only, with no shared credential pool or account switching                                 |
-| D5  | Model metadata, classifier calls and routing policy stay in model-router                                        |
+| D5  | Model metadata, model-selection classification and routing policy stay in model-router                                        |
 | D6  | Exact model IDs on native routes; only plan routes may map an ID (`upstream_model`)                             |
 | D7  | No provider fallback; optional retry only of 503/529 answers and failed dials                                   |
 | D8  | Loopback listener and a separate local access token                                                             |
@@ -87,7 +87,7 @@ There is no plugin interface or general routing framework.
 
 Model-router selects a native ID and effort.
 Claude Code constructs the request.
-The proxy reads enough JSON to select an upstream, then forwards the original bytes.
+The proxy reads enough JSON to select an upstream. It forwards the original bytes unless a documented transformation applies. On an opted-in Auto Mode route it consumes the review request and checks the response separately.
 On server-key and `none` routes it removes `pattern` keywords from tool input schemas.
 Third-party providers validate those regexes in other dialects and reject the whole request;
 DeepSeek fails on Claude Code's `^[^\0]*$`. Native-only OAuth traffic stays byte-exact,
@@ -126,7 +126,7 @@ A retry happens before any response byte reaches the client, so a stream is neve
 Attempts are capped at 5 with jittered exponential backoff of at most 4 seconds per step. A `Retry-After` of more than 4 seconds is passed to the client unchanged. Claude Code retries too, so the relay budget stays small. Backoff stops when the client hangs up.
 There is no fallback to another model or provider.
 
-A response body is never accumulated as a full stream.
+The relay does not buffer a full stream. For Auto Mode, it buffers a native JSON reply up to 4 MiB, or holds the final SSE delta and bounded tool arguments until review completes.
 After response commitment, a transport error ends the connection.
 An upstream body that sends no bytes for 10 minutes is aborted. Each read restarts the wait, so a long stream is not cut. One blocked write to the client has the same limit.
 Native forwarding preserves transport failures. The ChatGPT adapter translates explicit upstream failure events to Anthropic errors and treats premature EOF as a broken stream.
@@ -160,7 +160,7 @@ and [gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol).
 These sources do not replace live acceptance for the installed client version.
 
 The integration guide records provider-file selection and discovery limits.
-Classifier protocols remain outside this proxy.
+Model-router's classifier chooses a model. The proxy's optional [Auto Mode review](configuration.md#auto-mode-tool-review) instead evaluates tool calls on the final Messages response, including after Codex translation. The relay sends these calls and bounded context to a dedicated Chat Completions, System One, or OpenAI Decisions endpoint in the same profile. Decisions responses must match the full batch’s question IDs and pass probability validation; only a safe choice at or above the configured threshold can produce a permissive verdict. Native Claude routes can continue to pass upstream verdicts through untouched.
 Its optional development validator imports the trusted router source, not a runtime dependency.
 
 ## Risks

@@ -40,7 +40,7 @@ func (s *ReloadableServer) ReplaceIfIdle(ctx context.Context, next *Server) bool
 	s.current, s.stopStats = next, next.startStats(ctx)
 	s.gate.Unlock()
 	stop()
-	previous.transport.CloseIdleConnections()
+	previous.closeIdleConnections()
 	return true
 }
 
@@ -58,5 +58,5 @@ func (s *ReloadableServer) Serve(ctx context.Context, listener net.Listener) err
 // Close retires the final snapshot after serving and control operations end.
 func (s *ReloadableServer) Close() {
 	s.stopStats()
-	s.current.transport.CloseIdleConnections()
+	s.current.closeIdleConnections()
 }

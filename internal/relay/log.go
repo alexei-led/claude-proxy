@@ -35,7 +35,7 @@ const (
 
 var logLevels = map[string]slog.Level{
 	"trace": LevelTrace, "debug": slog.LevelDebug, "info": slog.LevelInfo,
-	"warn": slog.LevelWarn, "error": slog.LevelError,
+	"warn": slog.LevelWarn, eventError: slog.LevelError,
 }
 
 func parseLogLevel(name string) (slog.Level, error) {
@@ -111,6 +111,9 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	if w.expected {
 		level = LevelTrace
 	}
+	if w.review != nil && w.review.failure != "" && result != outcomeClientClosed {
+		level = slog.LevelWarn
+	}
 	detailed := true
 	if result == outcomeOK && kind == kindMessages && level == slog.LevelInfo && s.logger != nil {
 		if s.logger.Enabled(ctx, slog.LevelDebug) {
@@ -134,6 +137,16 @@ func (s *Server) logRequest(ctx context.Context, w *responseSummary, method, kin
 	}
 	if w.returnMark != nil && w.returnMark.added {
 		attrs = append(attrs, slog.Bool("return_mark", true))
+	}
+	if w.review != nil {
+		attrs = append(attrs, slog.Bool("review_requested", true))
+		if w.review.abstained != 0 {
+			attrs = append(attrs, slog.Int("review_abstained", w.review.abstained))
+		}
+		add("review_failure", w.review.failure)
+		if w.review.httpStatus != 0 {
+			attrs = append(attrs, slog.Int("classifier_http_status", w.review.httpStatus))
+		}
 	}
 	if !detailed {
 		add("model", w.model)

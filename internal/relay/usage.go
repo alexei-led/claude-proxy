@@ -59,9 +59,9 @@ func (tap *usageTap) begin(header http.Header) {
 	media, _, err := mime.ParseMediaType(header.Get("Content-Type"))
 	switch {
 	case err != nil:
-	case media == "text/event-stream":
+	case media == mediaSSE:
 		tap.mode = tapSSE
-	case media == "application/json":
+	case media == mediaJSON:
 		tap.mode = tapJSON
 	}
 }
@@ -122,7 +122,7 @@ func (tap *usageTap) line(line []byte) {
 			Error *errorField  `json:"error"`
 		}
 		switch tap.event {
-		case "message_start", "message_delta", eventError:
+		case eventMessageStart, eventMessageDelta, eventError:
 		default:
 			return
 		}
@@ -130,7 +130,7 @@ func (tap *usageTap) line(line []byte) {
 			return
 		}
 		if data.Message != nil {
-			if tap.event == "message_start" {
+			if tap.event == eventMessageStart {
 				tap.model = bodyReportedModel(data.Message.Model)
 			}
 			tap.apply(data.Message.Usage)

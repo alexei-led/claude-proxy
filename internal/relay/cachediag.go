@@ -177,11 +177,11 @@ func kindOf(item []byte) inputKind {
 		return kindInvalid
 	}
 	switch head.Type {
-	case "message":
+	case responseMessage:
 		switch head.Role {
-		case "user":
+		case roleUser:
 			return kindUser
-		case "assistant":
+		case roleAssistant:
 			return kindAssistant
 		case "developer":
 			return kindDeveloper

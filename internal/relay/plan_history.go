@@ -116,7 +116,7 @@ func editPlanMessage(message json.RawMessage, prefix string) (json.RawMessage, b
 	var kind struct {
 		Role string `json:"role"`
 	}
-	if json.Unmarshal(message, &kind) != nil || kind.Role != "assistant" {
+	if json.Unmarshal(message, &kind) != nil || kind.Role != roleAssistant {
 		return message, false
 	}
 	var empty bool
@@ -133,7 +133,7 @@ func editPlanMessage(message json.RawMessage, prefix string) (json.RawMessage, b
 
 func editReplayBlock(raw json.RawMessage, prefix string) (json.RawMessage, bool) {
 	var block historyBlock
-	if json.Unmarshal(raw, &block) != nil || block.Type != "thinking" {
+	if json.Unmarshal(raw, &block) != nil || block.Type != thinkingBlock {
 		return raw, false
 	}
 	if !strings.HasPrefix(block.Signature, planSignaturePrefix) && !strings.HasPrefix(block.Signature, planScopedPrefix) {

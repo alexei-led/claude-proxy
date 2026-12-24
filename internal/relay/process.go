@@ -24,10 +24,17 @@ func Serve(ctx context.Context, config *Config, logger *slog.Logger) error {
 }
 
 func (s *Server) serveListener(ctx context.Context, listener net.Listener, grace time.Duration) error {
-	defer s.transport.CloseIdleConnections()
+	defer s.closeIdleConnections()
 	// Runs after shutdown has drained requests, so the final summary is complete.
 	defer s.startStats(ctx)()
 	return serveHTTP(ctx, listener, grace, s, s.config, s.logger)
+}
+
+func (s *Server) closeIdleConnections() {
+	s.transport.CloseIdleConnections()
+	if s.classifierTransport != nil {
+		s.classifierTransport.CloseIdleConnections()
+	}
 }
 
 func (s *Server) startStats(ctx context.Context) func() {

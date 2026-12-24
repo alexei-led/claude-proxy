@@ -56,6 +56,7 @@ The parser rejects null values, extra JSON values and unsupported versions.
 | `router_provider`   | No       | Router profile name the child selects; `model-proxy` by default          |
 | `upstreams`         | Yes      | Nonempty object of named upstreams                                       |
 | `models`            | Yes      | Nonempty object of exact native model IDs                                |
+| `auto_mode_classifier` | No    | Dedicated model endpoint for [Auto Mode tool review](#auto-mode-tool-review) |
 | `runtime`           | No       | Idle timeout, concurrency, header wait, log level and fixed managed mode |
 
 ### Router profile selection
@@ -123,6 +124,51 @@ Control messages contain process and generation metadata and traffic counts, nev
 Listener hostnames, wildcard addresses and leading-zero ports are invalid.
 Each profile needs its own listener, token and provider keys.
 No environment interpolation, inline secrets or shell commands are supported.
+
+### Auto Mode tool review
+
+This integration is experimental and supports bounded text history. Enable it only on models whose upstream does not provide Claude Code's server-side verdicts. The proxy makes a separate safety inference request for those models. The coding model still uses its original upstream and credentials. Leave `auto_mode` unset on Claude routes that return their own verdicts.
+
+For example, merge these fields into an existing profile; keep its other model fields and use exact model IDs from that profile:
+
+```json
+{
+  "auto_mode_classifier": {
+    "url": "http://127.0.0.1:8080/v1/chat/completions",
+    "model": "local-safety-model"
+  },
+  "models": {
+    "valar-model-id": { "upstream": "valar", "auto_mode": true },
+    "deepseek-flash": { "upstream": "deepseek", "auto_mode": true },
+    "glm-model-id": { "upstream": "zai", "auto_mode": true },
+    "gpt-model-id": { "upstream": "codex", "auto_mode": true },
+    "claude-model-id": { "upstream": "anthropic" }
+  }
+}
+```
+
+- `api`: Wire protocol. Defaults to `chat-completions` for existing profiles. Set `system-one` or `openai-decisions` explicitly for a Decisions API.
+- `url`: Complete endpoint for the selected protocol. The same [endpoint restrictions](#upstreams) apply; use HTTPS for remote endpoints and a literal loopback address for local HTTP. The proxy does not infer the protocol from this URL or interpolate variables in it.
+- `model`: Exact model selector accepted by that endpoint.
+- `threshold`: Decisions APIs only. Minimum reported probability for `not_flagged`, inclusive. Defaults to `0.9`; valid values are greater than `0.5` and at most `1`. Below the threshold, a safe choice becomes unavailable; `flagged` is not subject to this threshold. This is a policy setting, not a guarantee of safety or calibration.
+- `key_file`: Optional dedicated Bearer key file, relative to the profile or absolute. A local endpoint can omit it. The proxy never reuses the generation credential or follows classifier redirects.
+- `models.<id>.auto_mode`: Opts that model into this profile's classifier. Defaults to off. The adapter supports native Messages, `codex_oauth` and `chatgpt_plan` routes when the client requests server review.
+
+| `api` | Endpoint and model examples |
+| --- | --- |
+| `chat-completions` | A compatible `/v1/chat/completions` endpoint, such as the local example above. The model returns one non-streaming choice with `finish_reason: "stop"` and an ID-to-verdict JSON object in `message.content`. |
+| `system-one` | [TypeSafe Jev](https://docs.typesafe.ai/primitives/choice.md): `https://api.typesafe.ai/v1/systemone`, `jev-1.16.0`. [Cloudflare Clef 2](https://developers.cloudflare.com/workers-ai/models/clef-2/): `https://api.cloudflare.com/client/v4/accounts/<account-id>/ai/run/@cf/cloudflare/clef-2`, `clef-2`; for Clef Flash use `@cf/cloudflare/clef-flash` in the path and `clef-flash` as the model. [Valar](https://docs.valarhq.ai/api-reference/decisions-api/create-a-decision): `https://api.valarhq.ai/v1/decisions`, `joey-1` or `elephant-1`. A local System One-compatible endpoint can use this protocol too. |
+| `openai-decisions` | [OpenAI Decisions](https://platform.openai.com/docs/guides/decisions): `https://api.openai.com/v1/decisions`, `gpt-6-luna`. This is not Chat Completions or the Responses API. |
+
+For Decisions APIs, one request carries shared evidence and one named choice per proposed call. The relay binds answers by its own question IDs, not response order. Each answer must include exactly the three requested labels with finite probabilities in `[0, 1]`, summing to 1 within 0.001 for rounding, and select a highest-probability label. Missing, duplicate or unknown IDs, invalid probabilities, or a refusal make the whole batch unavailable. A valid `uncertain` or below-threshold `not_flagged` makes only that call unavailable. No other classifier is tried on failure.
+
+Use Claude Code v2.1.345 or later for acceptance testing. Start a test session with `--permission-mode auto` and check **Auto mode server** under `/status` before and after a tool call that requires review. See the [Claude Code gateway guide](https://code.claude.com/docs/en/llm-gateway-protocol#debug-auto-mode-checks) for client prerequisites. The `auto` permission mode, an enabled status or a successful Read alone does not prove that Claude Code sent a review request or consumed the verdict. Check the relay's `review_requested` record and the actual tool outcome. See [Auto Mode verification](verification.md#auto-mode-tool-review) for tested combinations and gaps.
+
+The proxy handles `dangerous-tool-use-2026-09-03` with version 1 classifier context. It rejects a safeguards body without that beta and does not forward the body to the generation provider. Ordinary requests are not reviewed; the proxy cannot force the client to request server review. A reviewed reply with no tool calls makes no classifier request. The classifier has up to 20 seconds for one check per tool-calling reply; there is no retry or fallback at the proxy.
+
+To bound the classifier request, the relay accepts up to 32 tool calls and 64 KiB of IDs, names and arguments in one batch. The relay preserves user and mid-conversation system text and user-role tool results in original order within a separate 64 KiB budget. Tool results may contain user feedback. The relay preserves each result and its uniquely matched earlier tool call without truncation. Missing or ambiguous call IDs and nested non-text attachments make review unavailable. System entries can convey restrictions but cannot grant authorization. A separate 24 KiB budget holds visible assistant text and unlinked client tool calls in full, so an answer such as “no” does not lose the question it refers to. Private reasoning blocks and provider signatures are omitted. Codex commentary replayed in the same account scope is retained as assistant text. If the route cannot replay that commentary, the relay does not send it to the classifier and returns no permissive verdict until the incomplete history is removed. A classifier environment over 16 KiB, history over either budget, or unsupported history content or placement makes review unavailable (`review_failure=context_limit`). This can persist on later turns while the client keeps that history. Compact the conversation or start a new text-only session; restate any restrictions that still apply. A malformed or compressed reviewed native response, a JSON reply over 4 MiB, or an SSE frame over 1 MiB fails closed. The review accepts at most 256 content blocks. A timeout, refusal, malformed result or ambiguous tool call does not produce a permissive verdict. The adapter is not Anthropic's classifier or a sandbox, and does not implement Anthropic's natural-language policy override semantics. It reviews client tool calls only; a provider-side tool such as hosted search already ran before its result reaches the relay.
+
+**Data boundary:** The classifier sees proposed tool arguments, the agent environment from Claude Code, and excerpts of conversation and tool results. These can contain paths, code and secrets. Hosted classifiers may impose smaller context limits or silently truncate text; the relay cannot attest what the provider evaluated. Use a classifier approved for the whole profile, use a separate configuration for work and personal data, and keep Claude Code permission rules and sandboxing in place. If no endpoint is approved, use a different Claude Code permission mode.
 
 ### Upstreams
 
@@ -207,7 +253,7 @@ Valar SSO, server-key and unauthenticated routes use this header allowlist:
 
 These routes receive no client OAuth, device, workspace or organization headers.
 Native routes still receive client body metadata. The ChatGPT route builds a Responses request with the fields supported for plan usage.
-These routes lose only the `pattern` keywords in `tools[].input_schema`; see [HTTP endpoints](#http-endpoints).
+These routes remove `pattern` keywords from `tools[].input_schema`. For the other transformations, see [HTTP endpoints](#http-endpoints).
 
 The server accepts only the configured Host and port.
 It rejects Origin, browser Fetch Metadata, cookies, proxy credentials and upgrades.
@@ -279,9 +325,10 @@ On `bearer`, `x_api_key` and `none` routes it first removes every `pattern` sche
 because third-party providers reject regexes Anthropic accepts.
 A property named `pattern` and data keywords such as `enum` or `default` stay intact.
 In mixed profiles, the broker removes private ChatGPT reasoning blocks from native requests. Native messages requiring neither edit retain their original bytes.
-Native forwarding preserves SSE framing and model IDs.
-The relay does not forward the client's `Accept-Encoding`, so providers send uncompressed responses and the relay can read their token usage. A response that a provider compresses anyway is forwarded unchanged, without usage.
-An upstream 3xx, 4xx or 5xx response remains an upstream response.
+Native forwarding preserves SSE framing and model IDs when review is not requested.
+The relay does not forward the client's `Accept-Encoding`, so providers send uncompressed responses and the relay can read their token usage. A response that a provider compresses anyway is normally forwarded unchanged, without usage.
+For [Auto Mode tool review](#auto-mode-tool-review), the relay removes review fields before forwarding both generation and token-counting requests. For a reviewed generation it requires an uncompressed HTTP 200 for a successful reply, and adds its own verdicts to the JSON reply or final SSE delta. It does not preserve byte-for-byte framing on that path.
+An upstream 3xx, 4xx or 5xx response normally remains an upstream response.
 A broken stream ends without a synthetic completion or replay.
 
 On ChatGPT plan routes, the relay maps the error codes of the backend. `context_length_exceeded` becomes status 400 with the text `Prompt is too long`, so Claude Code can compact the conversation. Quota codes become 429. The relay holds the start of a stream until the model produces output, so an earlier error keeps its HTTP status. After output, the error is a streamed `error` event.
@@ -340,7 +387,7 @@ Logs record lifecycle events, one record per request that deserves attention, an
 
 | Level   | Records                                                                                                                                                                                                      |
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `warn`  | Any failure except the expected rejections under `trace`: local rejection, capacity 429, provider error, timeout, broken stream                                                                              |
+| `warn`  | Any failure except the expected rejections under `trace`: local rejection, capacity 429, provider error, timeout, broken stream, or failure of a requested tool review                                                                                     |
 | `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups                                                                                                                 |
 | `debug` | Detailed successful generation records                                                                                                                                                                       |
 | `trace` | Successful catalog requests and token counts without retries, and expected rejections: token counts for a model without a counting URL (404), and `HEAD` probes of unknown paths without the local key (401) |
@@ -349,7 +396,7 @@ A setting shows its level and everything above it. The defaults are `debug` in a
 
 ### Request records
 
-Each record has the profile, relay request ID, method, path kind (`messages`, `count_tokens`, `models` or `unknown`), status, outcome and elapsed time. The short success record at `info` also has the route and retry details, if applicable. Detailed records include byte counts. Other fields appear only when they apply:
+Each record has the profile, relay request ID, method, path kind (`messages`, `count_tokens`, `models` or `unknown`), status, outcome and elapsed time. The short success record at `info` also has the route and retry details, if applicable. Detailed records include byte counts. Reviewed requests also report `review_requested`. `review_failure` and `classifier_http_status` distinguish classifier failure from generation failure; `review_abstained` counts valid decisions that produced no verdict. These fields omit evidence, tokens, URLs and raw classifier replies. Other fields appear only when they apply:
 
 | Field                                                                      | Meaning                                                                                                             |
 | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |

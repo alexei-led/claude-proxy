@@ -30,9 +30,9 @@ func transportCause(err error) string {
 	case errors.Is(err, errUpgradeRejected):
 		return "upgrade_rejected"
 	case errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
+		return outcomeTimeout
 	case errors.As(err, &netErr) && netErr.Timeout():
-		return "timeout"
+		return outcomeTimeout
 	case errors.As(err, &cert), errors.As(err, &unknown), errors.As(err, &record):
 		return "tls"
 	case errors.As(err, &dns):
@@ -71,7 +71,7 @@ func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy 
 		transport = &retrier{base: transport, attempts: route.attempts, delay: retryBaseDelay}
 	}
 	return &httputil.ReverseProxy{
-		Transport:     transport,
+		Transport:     safeguardTransport{transport},
 		FlushInterval: -1,
 		ErrorLog:      log.New(io.Discard, "", 0),
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -117,7 +117,11 @@ func (s *Server) proxy(route *upstream, target *url.URL) *httputil.ReverseProxy 
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if summary, ok := w.(*responseSummary); ok && r.Context().Err() == nil {
-				summary.failureOrigin, summary.failureCause = failureTransport, transportCause(err)
+				if errors.Is(err, errSafeguardProtocol) {
+					summary.failureOrigin, summary.failureCause = failureProvider, reviewInvalidProtocol
+				} else {
+					summary.failureOrigin, summary.failureCause = failureTransport, transportCause(err)
+				}
 			}
 			status := http.StatusBadGateway
 			var networkError net.Error

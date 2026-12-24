@@ -54,6 +54,7 @@ type upstreamConfig struct {
 	Retry          *retryConfig `json:"retry,omitempty"`
 }
 type modelConfig struct {
+	AutoMode      bool    `json:"auto_mode,omitempty"`
 	UpstreamModel *string `json:"upstream_model,omitempty"`
 	ServiceTier   *string `json:"service_tier,omitempty"`
 	Upstream      string  `json:"upstream"`
@@ -69,14 +70,15 @@ type runtimeConfig struct {
 }
 
 type fileConfig struct {
-	Runtime         runtimeConfig             `json:"runtime,omitempty"`
-	Version         int                       `json:"version"`
-	Profile         string                    `json:"profile"`
-	Listen          string                    `json:"listen"`
-	AccessTokenFile string                    `json:"access_token_file"`
-	RouterProvider  string                    `json:"router_provider,omitempty"`
-	Upstreams       map[string]upstreamConfig `json:"upstreams"`
-	Models          map[string]modelConfig    `json:"models"`
+	AutoModeClassifier *classifierConfig         `json:"auto_mode_classifier,omitempty"`
+	Runtime            runtimeConfig             `json:"runtime,omitempty"`
+	Version            int                       `json:"version"`
+	Profile            string                    `json:"profile"`
+	Listen             string                    `json:"listen"`
+	AccessTokenFile    string                    `json:"access_token_file"`
+	RouterProvider     string                    `json:"router_provider,omitempty"`
+	Upstreams          map[string]upstreamConfig `json:"upstreams"`
+	Models             map[string]modelConfig    `json:"models"`
 }
 type upstream struct {
 	valarFile    string
@@ -90,6 +92,7 @@ type upstream struct {
 	attempts     int // total tries per request; 0 or 1 means no retry
 }
 type model struct {
+	autoMode      bool
 	upstreamModel string
 	serviceTier   string
 	upstream      *upstream
@@ -99,6 +102,7 @@ type model struct {
 
 // Config is a validated, immutable snapshot of one profile.
 type Config struct {
+	classifier     *classifierTarget
 	profile        string
 	listen         string
 	token          string
@@ -134,6 +138,13 @@ func LoadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	var classifier *classifierTarget
+	if raw.AutoModeClassifier != nil {
+		classifier, err = compileClassifier(path, raw.AutoModeClassifier)
+		if err != nil {
+			return nil, err
+		}
+	}
 	compiled := make(map[string]*upstream, len(raw.Upstreams))
 	for label, entry := range raw.Upstreams {
 		if !safeLabel(label) {
@@ -150,7 +161,7 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	config := &Config{
-		profile: raw.Profile, listen: raw.Listen, token: token, routerProvider: raw.RouterProvider,
+		classifier: classifier, profile: raw.Profile, listen: raw.Listen, token: token, routerProvider: raw.RouterProvider,
 		models:      make(map[string]model, len(raw.Models)),
 		idleTimeout: settings.idle, concurrency: settings.limit, headerWait: settings.headerWait, logLevel: settings.logLevel,
 		managedFixed: raw.Runtime.ManagedFixedEndpoint, cacheDiag: raw.Runtime.CacheDiagnostics,
@@ -171,11 +182,18 @@ func LoadConfig(path string) (*Config, error) {
 		if entry.ServiceTier != nil {
 			tier = *entry.ServiceTier
 		}
-		config.models[id] = model{upstreamModel: upstreamID, serviceTier: tier, upstream: route, label: entry.Upstream, displayName: entry.DisplayName}
+		if entry.AutoMode && classifier == nil {
+			return nil, errors.New("model auto_mode requires auto_mode_classifier")
+		}
+		config.models[id] = model{autoMode: entry.AutoMode, upstreamModel: upstreamID, serviceTier: tier, upstream: route, label: entry.Upstream, displayName: entry.DisplayName}
 	}
 	keys := make(map[string]string, len(compiled))
 	for name, entry := range compiled {
 		keys[name] = entry.key
+	}
+	if classifier != nil {
+		// An empty upstream label cannot occur in the configuration.
+		keys[""] = classifier.key
 	}
 	snapshot, err := json.Marshal(struct {
 		Config fileConfig
@@ -457,13 +475,24 @@ func validateConfigJSON(body []byte) error {
 		return errors.New("configuration must contain one object")
 	}
 	root, ok := value.(map[string]any)
-	if !ok || !onlyFields(root, "version", "profile", "listen", "access_token_file", "router_provider", "upstreams", "models", "runtime") {
+	if !ok || !onlyFields(root, "version", "profile", "listen", "access_token_file", "router_provider", "upstreams", "models", "runtime", "auto_mode_classifier") {
 		return errors.New("unknown configuration fields")
 	}
 	if value, exists := root["runtime"]; exists {
 		runtime, ok := value.(map[string]any)
 		if !ok || !onlyFields(runtime, "idle_timeout", "max_inflight", "response_header_timeout", "log_level", "managed_fixed_endpoint", "cache_diagnostics") {
 			return errors.New("unknown runtime fields")
+		}
+	}
+	if value, exists := root["auto_mode_classifier"]; exists {
+		classifier, ok := value.(map[string]any)
+		if !ok || !onlyFields(classifier, "url", "model", "key_file", "api", "threshold") {
+			return errors.New("unknown auto_mode_classifier fields")
+		}
+		if value, exists := classifier["api"]; exists {
+			if api, typed := value.(string); !typed || api == "" {
+				return errors.New("auto_mode_classifier.api must name a protocol")
+			}
 		}
 	}
 	upstreams, ok := root["upstreams"].(map[string]any)
@@ -492,7 +521,7 @@ func validateConfigJSON(body []byte) error {
 	}
 	for _, v := range models {
 		entry, isObject := v.(map[string]any)
-		if !isObject || !onlyFields(entry, "upstream", "display_name", "upstream_model", "service_tier") {
+		if !isObject || !onlyFields(entry, "upstream", "display_name", "upstream_model", "service_tier", "auto_mode") {
 			return errors.New("unknown model fields")
 		}
 	}
