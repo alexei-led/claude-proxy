@@ -296,6 +296,7 @@ After the fix:
 
 - **Live generation:** A second personal Codex run with `gpt-6-luna` produced one proposed Read. The loopback System One endpoint returned `not_flagged` for that call; Claude Code completed Read and returned the file marker. The Codex credential was unchanged.
 - **Local client verdicts:** Two real Claude Code sessions used a loopback Messages generator and a loopback System One classifier. One Read completed after `not_flagged`. One Write returned an error after `flagged` and did not create the synthetic file. Each session sent one classifier request.
+- **Linked history:** Claude Code 2.1.358 used one loopback session for both an allowed Read and a denied Write. The second classifier request included the prior Read result and its linked call. Claude Code returned a Write error, and the synthetic file was not created.
 - **Not verified:** A denied action with a hosted generation model, live classifier endpoints through the relay, and other native model providers in Claude Code. The fixture results do not calibrate the threshold or measure classifier accuracy.
 
 ## OAuth usage for v0.7.1

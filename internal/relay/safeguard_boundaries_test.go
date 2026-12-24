@@ -111,14 +111,47 @@ func TestAutoModeHistoryPreservesOlderUserText(t *testing.T) {
 
 func TestAutoModeToolResultFeedbackIsProtected(t *testing.T) {
 	feedback := strings.Repeat("review ", 120) + "Keep the appendix unchanged."
-	raw := fmt.Sprintf(`[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_review","content":%q}]}]`, feedback)
-	history, limited, err := reviewHistory(json.RawMessage(raw))
-	if err != nil || limited || len(history) != 1 || !strings.Contains(history[0].Content[0].Data, feedback) {
-		t.Fatal("user feedback in tool result was truncated")
+	input := strings.Repeat("details ", 150) + "appendix"
+	call := fmt.Sprintf(`{"role":"assistant","content":[{"type":"tool_use","id":"call_review","name":"ReadNotes","input":{"memo":%q}}]}`, input)
+	result := fmt.Sprintf(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_review","is_error":true,"content":%q}]}`, feedback)
+	// Later assistant evidence would otherwise evict the referenced call.
+	trailing := strings.Repeat(`,{"role":"assistant","content":"`+strings.Repeat("x", 2000)+`"}`, 15)
+	history, limited, err := reviewHistory(json.RawMessage("[" + call + "," + result + trailing + "]"))
+	if err != nil || limited || len(history) < 2 ||
+		!strings.Contains(history[0].Content[0].Data, input) ||
+		!strings.Contains(history[1].Content[0].Data, feedback) ||
+		!strings.Contains(history[1].Content[0].Data, "is_error=true") {
+		t.Fatal("linked call or user feedback was lost")
 	}
-	overflow := fmt.Sprintf(`[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_review","content":%q}]}]`, strings.Repeat("x", maxReviewIntent))
-	if _, limited, err := reviewHistory(json.RawMessage(overflow)); err != nil || !limited {
-		t.Fatal("oversized result must fail closed")
+	for _, raw := range []string{
+		"[" + result + "]",
+		"[" + call + "," + call + "," + result + "]",
+		"[" + call + "," + result + "," + result + "]",
+		"[" + result + "," + call + "]",
+		"[" + call + "," + strings.Replace(result, feedback, strings.Repeat("x", maxReviewIntent), 1) + "]",
+	} {
+		if _, limited, err := reviewHistory(json.RawMessage(raw)); err != nil || !limited {
+			t.Fatal("ambiguous or oversized history must fail closed")
+		}
+	}
+}
+
+func TestAutoModeResultContentMustBeReadable(t *testing.T) {
+	const prefix = `[{"role":"assistant","content":[{"type":"tool_use","id":"call_review","name":"ReadNotes","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_review","content":`
+	for _, tc := range []struct {
+		data    string
+		limited bool
+	}{
+		{`"text result"`, false},
+		{`[{"type":"text","text":"note"},{"type":"tool_reference","tool_name":"ReadNotes"}]`, false},
+		{`[{"type":"text","text":"note"},{"type":"image"}]`, true},
+		{`[{"type":"document"}]`, true},
+		{`[{"type":"other"}]`, true},
+	} {
+		_, got, err := reviewHistory(json.RawMessage(prefix + tc.data + " }]}]"))
+		if err != nil || got != tc.limited {
+			t.Fatalf("limited=%t, want %t (%v)", got, tc.limited, err)
+		}
 	}
 }
 
