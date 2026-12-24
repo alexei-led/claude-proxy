@@ -90,7 +90,7 @@ func TestAutoModeTokenCountDoesNotForwardReview(t *testing.T) {
 	}
 }
 
-func TestAutoModeHistoryPreservesOlderUserText(t *testing.T) {
+func TestAutoModeOverflowingAssistantHistoryStaysUnavailable(t *testing.T) {
 	const userText = "Read the synthetic notes; do not modify them."
 	messages := make([]string, 1, 61)
 	messages[0] = fmt.Sprintf(`{"role":"user","content":%q}`, userText)
@@ -98,8 +98,8 @@ func TestAutoModeHistoryPreservesOlderUserText(t *testing.T) {
 		messages = append(messages, fmt.Sprintf(`{"role":"assistant","content":[{"type":"tool_use","id":"fixture-%d","name":"ReadNotes","input":{"data":%q}}]}`, i, strings.Repeat("x", 600)))
 	}
 	history, limited, err := reviewHistory(json.RawMessage("[" + strings.Join(messages, ",") + "]"))
-	if err != nil || limited || len(history) < 2 || len(history) >= len(messages) {
-		t.Fatalf("expected a bounded history without losing user intent: %v, limited=%t, messages=%d", err, limited, len(history))
+	if err != nil || !limited || len(history) < 2 || len(history) >= len(messages) {
+		t.Fatalf("expected unavailable for over-budget assistant history: %v, limited=%t, messages=%d", err, limited, len(history))
 	}
 	if history[0].Role != roleUser || history[0].Content[0].Data != userText {
 		t.Fatal("user instruction is missing from history")
@@ -114,8 +114,9 @@ func TestAutoModeToolResultFeedbackIsProtected(t *testing.T) {
 	input := strings.Repeat("details ", 150) + "appendix"
 	call := fmt.Sprintf(`{"role":"assistant","content":[{"type":"tool_use","id":"call_review","name":"ReadNotes","input":{"memo":%q}}]}`, input)
 	result := fmt.Sprintf(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_review","is_error":true,"content":%q}]}`, feedback)
-	// Later assistant evidence would otherwise evict the referenced call.
-	trailing := strings.Repeat(`,{"role":"assistant","content":"`+strings.Repeat("x", 2000)+`"}`, 15)
+	// Fill most of the separate assistant budget without spending the
+	// capacity reserved for feedback and its referenced call.
+	trailing := strings.Repeat(`,{"role":"assistant","content":"`+strings.Repeat("x", 2000)+`"}`, 11)
 	history, limited, err := reviewHistory(json.RawMessage("[" + call + "," + result + trailing + "]"))
 	if err != nil || limited || len(history) < 2 ||
 		!strings.Contains(history[0].Content[0].Data, input) ||
@@ -166,11 +167,21 @@ func TestAutoModeHistoryKeepsSystemRestrictions(t *testing.T) {
 	}
 }
 
+func TestAutoModeHistoryPreservesAssistantQuestion(t *testing.T) {
+	question := strings.Repeat("Review complete. ", 160) + "Should I update the appendix?"
+	raw := fmt.Sprintf(`[{"role":"assistant","content":%q},{"role":"user","content":"No, leave it unchanged."}]`, question)
+	history, limited, err := reviewHistory(json.RawMessage(raw))
+	if err != nil || limited || len(history) != 2 || history[0].Content[0].Data != question {
+		t.Fatal("assistant question lost the context of the user reply")
+	}
+}
+
 func TestAutoModeHistoryUnsupportedInputStaysUnavailable(t *testing.T) {
 	for _, raw := range []string{
 		`[{"role":"user","content":[{"type":"image"}]}]`,
 		`[{"role":"system","content":[{"type":"document"}]}]`,
 		`[{"role":"unknown","content":"unrecognized"}]`,
+		`[{"role":"assistant","content":[{"type":"tool_result","tool_use_id":"call_review","content":"unsupported placement"}]}]`,
 	} {
 		if _, limited, err := reviewHistory(json.RawMessage(raw)); err != nil || !limited {
 			t.Fatalf("unsupported input must not permit a decision: %v", err)

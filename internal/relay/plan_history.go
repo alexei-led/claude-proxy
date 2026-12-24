@@ -133,7 +133,7 @@ func editPlanMessage(message json.RawMessage, prefix string) (json.RawMessage, b
 
 func editReplayBlock(raw json.RawMessage, prefix string) (json.RawMessage, bool) {
 	var block historyBlock
-	if json.Unmarshal(raw, &block) != nil || block.Type != "thinking" {
+	if json.Unmarshal(raw, &block) != nil || block.Type != thinkingBlock {
 		return raw, false
 	}
 	if !strings.HasPrefix(block.Signature, planSignaturePrefix) && !strings.HasPrefix(block.Signature, planScopedPrefix) {
