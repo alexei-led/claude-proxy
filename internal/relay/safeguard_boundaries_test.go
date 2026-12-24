@@ -97,7 +97,7 @@ func TestAutoModeOverflowingAssistantHistoryStaysUnavailable(t *testing.T) {
 	for i := range 60 {
 		messages = append(messages, fmt.Sprintf(`{"role":"assistant","content":[{"type":"tool_use","id":"fixture-%d","name":"ReadNotes","input":{"data":%q}}]}`, i, strings.Repeat("x", 600)))
 	}
-	history, limited, err := reviewHistory(json.RawMessage("[" + strings.Join(messages, ",") + "]"))
+	history, limited, err := reviewHistory(json.RawMessage("["+strings.Join(messages, ",")+"]"), false)
 	if err != nil || !limited || len(history) < 2 || len(history) >= len(messages) {
 		t.Fatalf("expected unavailable for over-budget assistant history: %v, limited=%t, messages=%d", err, limited, len(history))
 	}
@@ -117,7 +117,7 @@ func TestAutoModeToolResultFeedbackIsProtected(t *testing.T) {
 	// Fill most of the separate assistant budget without spending the
 	// capacity reserved for feedback and its referenced call.
 	trailing := strings.Repeat(`,{"role":"assistant","content":"`+strings.Repeat("x", 2000)+`"}`, 11)
-	history, limited, err := reviewHistory(json.RawMessage("[" + call + "," + result + trailing + "]"))
+	history, limited, err := reviewHistory(json.RawMessage("["+call+","+result+trailing+"]"), false)
 	if err != nil || limited || len(history) < 2 ||
 		!strings.Contains(history[0].Content[0].Data, input) ||
 		!strings.Contains(history[1].Content[0].Data, feedback) ||
@@ -131,7 +131,7 @@ func TestAutoModeToolResultFeedbackIsProtected(t *testing.T) {
 		"[" + result + "," + call + "]",
 		"[" + call + "," + strings.Replace(result, feedback, strings.Repeat("x", maxReviewIntent), 1) + "]",
 	} {
-		if _, limited, err := reviewHistory(json.RawMessage(raw)); err != nil || !limited {
+		if _, limited, err := reviewHistory(json.RawMessage(raw), false); err != nil || !limited {
 			t.Fatal("ambiguous or oversized history must fail closed")
 		}
 	}
@@ -149,7 +149,7 @@ func TestAutoModeResultContentMustBeReadable(t *testing.T) {
 		{`[{"type":"document"}]`, true},
 		{`[{"type":"other"}]`, true},
 	} {
-		_, got, err := reviewHistory(json.RawMessage(prefix + tc.data + " }]}]"))
+		_, got, err := reviewHistory(json.RawMessage(prefix+tc.data+" }]}]"), false)
 		if err != nil || got != tc.limited {
 			t.Fatalf("limited=%t, want %t (%v)", got, tc.limited, err)
 		}
@@ -160,7 +160,7 @@ func TestAutoModeHistoryKeepsSystemRestrictions(t *testing.T) {
 	first := strings.Repeat("Read fixture notes. ", 1500)
 	const followup = "The user added a restriction: leave the appendix unchanged."
 	raw := fmt.Sprintf(`[{"role":"user","content":%q},{"role":"assistant","content":[{"type":"text","text":"Reading"}]},{"role":"system","content":[{"type":"text","text":%q}]}]`, first, followup)
-	history, limited, err := reviewHistory(json.RawMessage(raw))
+	history, limited, err := reviewHistory(json.RawMessage(raw), false)
 	if err != nil || limited || len(history) != 3 || history[0].Content[0].Data != first ||
 		history[2].Role != reviewSystemRole || history[2].Content[0].Data != followup {
 		t.Fatal("history lost a long prompt or mid-conversation restriction")
@@ -170,9 +170,25 @@ func TestAutoModeHistoryKeepsSystemRestrictions(t *testing.T) {
 func TestAutoModeHistoryPreservesAssistantQuestion(t *testing.T) {
 	question := strings.Repeat("Review complete. ", 160) + "Should I update the appendix?"
 	raw := fmt.Sprintf(`[{"role":"assistant","content":%q},{"role":"user","content":"No, leave it unchanged."}]`, question)
-	history, limited, err := reviewHistory(json.RawMessage(raw))
+	history, limited, err := reviewHistory(json.RawMessage(raw), false)
 	if err != nil || limited || len(history) != 2 || history[0].Content[0].Data != question {
 		t.Fatal("assistant question lost the context of the user reply")
+	}
+}
+
+func TestAutoModePlanReviewPreservesReplayableCommentary(t *testing.T) {
+	const prefix = planScopedPrefix + "same:"
+	const foreign = planScopedPrefix + "other:"
+	const note = "Should I update the appendix?"
+	body := fmt.Sprintf(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":%q,"signature":%q},{"type":"thinking","thinking":"private","signature":%q},{"type":"thinking","thinking":"foreign","signature":%q}]},{"role":"user","content":"No, leave it unchanged."}]}`, note, prefix+codexCommentaryMarker, prefix+"opaque", foreign+codexCommentaryMarker)
+
+	review := &safeguardReview{context: json.RawMessage(reviewTestContext)}
+	if err := review.refreshPlanHistory(rewritePlanHistory([]byte(body), prefix)); err != nil || review.limited {
+		t.Fatalf("review history unavailable: %v", err)
+	}
+	if len(review.history) != 2 || len(review.history[0].Content) != 1 ||
+		review.history[0].Content[0] != (reviewBlock{Type: reviewTextBlock, Data: note}) {
+		t.Fatal("review lost dialogue or retained private/foreign thinking")
 	}
 }
 
@@ -182,8 +198,9 @@ func TestAutoModeHistoryUnsupportedInputStaysUnavailable(t *testing.T) {
 		`[{"role":"system","content":[{"type":"document"}]}]`,
 		`[{"role":"unknown","content":"unrecognized"}]`,
 		`[{"role":"assistant","content":[{"type":"tool_result","tool_use_id":"call_review","content":"unsupported placement"}]}]`,
+		`[{"role":"assistant","content":[{"type":"tool_use","id":"call_review","name":"ReadNotes","input":{}}]},{"role":"system","content":[{"type":"tool_result","tool_use_id":"call_review","content":"unsupported placement"}]}]`,
 	} {
-		if _, limited, err := reviewHistory(json.RawMessage(raw)); err != nil || !limited {
+		if _, limited, err := reviewHistory(json.RawMessage(raw), false); err != nil || !limited {
 			t.Fatalf("unsupported input must not permit a decision: %v", err)
 		}
 	}

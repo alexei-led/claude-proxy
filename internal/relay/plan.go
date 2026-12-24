@@ -209,6 +209,10 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 	}
 	prefix := planScopedPrefix + access.HistoryScope + ":"
 	body = rewritePlanHistory(body, prefix)
+	if w.review != nil && w.review.refreshPlanHistory(body) != nil {
+		localError(w, http.StatusBadRequest)
+		return
+	}
 	cacheKey := s.codexCacheKey(metadata, codex)
 	converted, err := planRequest(r.Context(), route.upstreamModel, body, cacheKey, route.serviceTier)
 	if err != nil {

@@ -29,6 +29,7 @@ const (
 	reviewTextBlock         = "text"
 	reviewToolResult        = "tool_result"
 	thinkingBlock           = "thinking"
+	codexCommentaryMarker   = "cpa:commentary:v1"
 	reviewContextLimit      = "context_limit"
 	reviewInvalidProtocol   = "invalid_safeguards_response"
 	maxReviewIntent         = 64 << 10
@@ -156,8 +157,8 @@ func (s *Server) prepareSafeguards(w *responseSummary, r *http.Request, body []b
 				return nil, errSafeguardProtocol
 			}
 			continue
-		case "messages":
-			if field.key != "messages" && hasBeta {
+		case kindMessages:
+			if field.key != kindMessages && hasBeta {
 				return nil, errSafeguardProtocol
 			}
 			history = field.value
@@ -177,13 +178,31 @@ func (s *Server) prepareSafeguards(w *responseSummary, r *http.Request, body []b
 	if !attachReview {
 		return encodeObject(kept), nil
 	}
-	transcript, lostIntent, err := reviewHistory(history)
+	transcript, lostIntent, err := reviewHistory(history, false)
 	if err != nil {
 		return nil, errSafeguardProtocol
 	}
 	w.review = &safeguardReview{transport: s.classifierTransport, target: s.config.classifier,
 		context: contextData, history: transcript, limited: lostIntent || len(contextData) > maxReviewContext}
 	return encodeObject(kept), nil
+}
+
+// refreshPlanHistory must run after rewritePlanHistory has filtered foreign
+// signatures and unwrapped the matching route's replayable commentary marker.
+func (r *safeguardReview) refreshPlanHistory(body []byte) error {
+	fields, ok := objectMembers(body)
+	if !ok {
+		return errSafeguardProtocol
+	}
+	for _, field := range fields {
+		if field.key == kindMessages {
+			history, limited, err := reviewHistory(field.value, true)
+			r.history = history
+			r.limited = limited || len(r.context) > maxReviewContext
+			return err
+		}
+	}
+	return errSafeguardProtocol
 }
 
 func reviewContextValid(raw json.RawMessage) bool {
@@ -195,14 +214,16 @@ func reviewContextValid(raw json.RawMessage) bool {
 }
 
 type reviewHistoryBlock struct {
-	Type     string          `json:"type"`
-	Text     string          `json:"text"`
-	Content  json.RawMessage `json:"content"`
-	ResultID string          `json:"tool_use_id"`
-	IsError  bool            `json:"is_error"`
-	ID       string          `json:"id"`
-	Name     string          `json:"name"`
-	Input    json.RawMessage `json:"input"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Content   json.RawMessage `json:"content"`
+	ResultID  string          `json:"tool_use_id"`
+	IsError   bool            `json:"is_error"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+	Thinking  string          `json:"thinking"`
+	Signature string          `json:"signature"`
 }
 
 type positionedBlock struct {
@@ -210,7 +231,7 @@ type positionedBlock struct {
 	block          reviewBlock
 }
 
-func reviewHistory(raw json.RawMessage) ([]reviewMessage, bool, error) {
+func reviewHistory(raw json.RawMessage, plan bool) ([]reviewMessage, bool, error) {
 	var messages []struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
@@ -234,7 +255,7 @@ func reviewHistory(raw json.RawMessage) ([]reviewMessage, bool, error) {
 			return nil, false, errSafeguardProtocol
 		}
 		for j, block := range blocks {
-			data, required, complete := links.classify(protect, block)
+			data, required, complete := links.classify(message.Role, block, plan)
 			lostIntent = lostIntent || !complete
 			if data == "" {
 				continue
@@ -249,7 +270,11 @@ func reviewHistory(raw json.RawMessage) ([]reviewMessage, bool, error) {
 				continue
 			}
 			*budget -= len(data) + overhead
-			selected = append(selected, positionedBlock{i, j, reviewBlock{block.Type, data}})
+			kind := block.Type
+			if kind == thinkingBlock {
+				kind = reviewTextBlock // only replayable commentary survives classify
+			}
+			selected = append(selected, positionedBlock{i, j, reviewBlock{kind, data}})
 		}
 	}
 	// Background evidence has a separate budget and cannot evict user or
@@ -297,13 +322,13 @@ type historyLinks struct {
 	pending   int
 }
 
-func (l *historyLinks) classify(protect bool, b reviewHistoryBlock) (data string, required, complete bool) {
-	if protect {
+func (l *historyLinks) classify(role string, b reviewHistoryBlock, plan bool) (data string, required, complete bool) {
+	if role == roleUser || role == reviewSystemRole {
 		switch b.Type {
 		case reviewTextBlock:
 			return b.Text, true, true
 		case reviewToolResult:
-			if _, duplicate := l.matched[b.ResultID]; duplicate || l.seenCalls[b.ResultID] ||
+			if _, duplicate := l.matched[b.ResultID]; role != roleUser || duplicate || l.seenCalls[b.ResultID] ||
 				modelLabel(b.ResultID) == "" || !readableToolResult(b.Content) {
 				return "", true, false
 			}
@@ -331,8 +356,14 @@ func (l *historyLinks) classify(protect bool, b reviewHistoryBlock) (data string
 			l.pending--
 		}
 		return b.toolUseText(), required, true
-	case thinkingBlock, "redacted_thinking":
-		// Private reasoning is not visible dialogue or user authorization.
+	case thinkingBlock:
+		// The pinned CLIProxyAPI translator replays marker-signed Codex
+		// commentary as assistant dialogue, not as private reasoning.
+		if plan && b.Signature == codexCommentaryMarker {
+			return b.Thinking, false, true
+		}
+		return "", false, true
+	case "redacted_thinking":
 		return "", false, true
 	default:
 		return "", false, false
