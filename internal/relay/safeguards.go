@@ -28,6 +28,7 @@ const (
 	maxReviewCalls          = 32
 	maxReviewContext        = 16 << 10
 	reviewTextBlock         = "text"
+	reviewToolResult        = "tool_result"
 	reviewContextLimit      = "context_limit"
 	reviewInvalidProtocol   = "invalid_safeguards_response"
 	maxReviewIntent         = 64 << 10
@@ -231,9 +232,13 @@ func reviewHistory(raw json.RawMessage) ([]reviewMessage, bool, error) {
 			return nil, false, errSafeguardProtocol
 		}
 		for j, block := range blocks {
-			if protect && block.Type == reviewTextBlock {
-				text := boundedHistoryBlock(block.Text, maxReviewIntent, &intentLeft)
-				lostIntent = lostIntent || len(text) != len(block.Text)
+			if protect && (block.Type == reviewTextBlock || block.Type == reviewToolResult) {
+				data := block.Text
+				if block.Type == reviewToolResult {
+					data = block.ResultID + ": " + string(block.Content)
+				}
+				text := boundedHistoryBlock(data, maxReviewIntent, &intentLeft)
+				lostIntent = lostIntent || len(text) != len(data)
 				if text != "" {
 					intent = append(intent, positionedBlock{i, j, reviewBlock{block.Type, text}})
 				}
@@ -292,7 +297,7 @@ func (b reviewHistoryBlock) evidence() (data string, limit int, known bool) {
 		return b.Text, 2000, true
 	case toolUse:
 		return b.ID + " " + b.Name + ": " + string(b.Input), 500, true
-	case "tool_result":
+	case reviewToolResult:
 		return b.ResultID + ": " + string(b.Content), 500, true
 	default:
 		return "", 0, false

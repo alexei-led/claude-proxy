@@ -95,7 +95,7 @@ func TestAutoModeHistoryPreservesOlderUserText(t *testing.T) {
 	messages := make([]string, 1, 61)
 	messages[0] = fmt.Sprintf(`{"role":"user","content":%q}`, userText)
 	for i := range 60 {
-		messages = append(messages, fmt.Sprintf(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"fixture-%d","content":%q}]}`, i, strings.Repeat("x", 600)))
+		messages = append(messages, fmt.Sprintf(`{"role":"assistant","content":[{"type":"tool_use","id":"fixture-%d","name":"ReadNotes","input":{"data":%q}}]}`, i, strings.Repeat("x", 600)))
 	}
 	history, limited, err := reviewHistory(json.RawMessage("[" + strings.Join(messages, ",") + "]"))
 	if err != nil || limited || len(history) < 2 || len(history) >= len(messages) {
@@ -106,6 +106,19 @@ func TestAutoModeHistoryPreservesOlderUserText(t *testing.T) {
 	}
 	if !strings.Contains(history[len(history)-1].Content[0].Data, "fixture-59") {
 		t.Fatal("recent tool evidence not preferred")
+	}
+}
+
+func TestAutoModeToolResultFeedbackIsProtected(t *testing.T) {
+	feedback := strings.Repeat("review ", 120) + "Keep the appendix unchanged."
+	raw := fmt.Sprintf(`[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_review","content":%q}]}]`, feedback)
+	history, limited, err := reviewHistory(json.RawMessage(raw))
+	if err != nil || limited || len(history) != 1 || !strings.Contains(history[0].Content[0].Data, feedback) {
+		t.Fatal("user feedback in tool result was truncated")
+	}
+	overflow := fmt.Sprintf(`[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_review","content":%q}]}]`, strings.Repeat("x", maxReviewIntent))
+	if _, limited, err := reviewHistory(json.RawMessage(overflow)); err != nil || !limited {
+		t.Fatal("oversized result must fail closed")
 	}
 }
 
