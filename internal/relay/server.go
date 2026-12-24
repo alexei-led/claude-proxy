@@ -37,7 +37,6 @@ type Server struct {
 	transport           *http.Transport
 	proxies             map[*url.URL]*httputil.ReverseProxy
 	slots               chan struct{}
-	hasPlan             bool
 	lifecycle           sync.Mutex
 	draining            bool
 	lastRequestDone     time.Time
@@ -76,7 +75,6 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 			route.codex.SetLogger(entry.label, logger)
 		}
 		if route.mode == planMode || route.mode == codexMode {
-			server.hasPlan = true
 			continue
 		}
 		for _, target := range []*url.URL{route.messages, route.count} {
@@ -264,9 +262,7 @@ func (s *Server) forward(w *responseSummary, r *http.Request, kind string) {
 	} else {
 		body = stripToolPatterns(body)
 	}
-	if s.hasPlan {
-		body = nativePlanHistory(body)
-	}
+	body = nativePlanHistory(body)
 	body = s.marks.apply(body, w.returnMark)
 	// A non-replayable body prevents Transport from retrying a generation even
 	// when the client supplies an idempotency header. Only the relay's own
