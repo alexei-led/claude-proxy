@@ -160,6 +160,37 @@ For example, merge these fields into an existing profile; keep its other model f
 | `system-one` | [TypeSafe Jev](https://docs.typesafe.ai/primitives/choice.md): `https://api.typesafe.ai/v1/systemone`, `jev-1.16.0`. [Cloudflare Clef 2](https://developers.cloudflare.com/workers-ai/models/clef-2/): `https://api.cloudflare.com/client/v4/accounts/<account-id>/ai/run/@cf/cloudflare/clef-2`, `clef-2`; for Clef Flash use `@cf/cloudflare/clef-flash` in the path and `clef-flash` as the model. [Valar](https://docs.valarhq.ai/api-reference/decisions-api/create-a-decision): `https://api.valarhq.ai/v1/decisions`, `joey-1` or `elephant-1`. A local System One-compatible endpoint can use this protocol too. |
 | `openai-decisions` | [OpenAI Decisions](https://platform.openai.com/docs/guides/decisions): `https://api.openai.com/v1/decisions`, `gpt-6-luna`. This is not Chat Completions or the Responses API. |
 
+#### Local Ollama examples
+
+Ollama serves both protocols locally. Start Ollama separately and install only models you trust. Use the literal loopback URL shown below: the endpoint validator does not accept `localhost` for HTTP. Merge **one** of these `auto_mode_classifier` objects into your existing proxy profile.
+
+For an Ollama decision model such as Clef Flash, use Ollama's [System One endpoint](https://docs.ollama.com/capabilities/decision):
+
+```json
+{
+  "auto_mode_classifier": {
+    "api": "system-one",
+    "url": "http://127.0.0.1:11434/v1/systemone",
+    "model": "clef-flash:latest",
+    "threshold": 0.9
+  }
+}
+```
+
+For an Ollama chat model such as Qwen, use its [OpenAI-compatible Chat Completions endpoint](https://docs.ollama.com/openai):
+
+```json
+{
+  "auto_mode_classifier": {
+    "api": "chat-completions",
+    "url": "http://127.0.0.1:11434/v1/chat/completions",
+    "model": "qwen3.5:9b"
+  }
+}
+```
+
+Set `auto_mode: true` on each generation model that should use the classifier. Each proxy profile has **one** classifier configuration shared by its opted-in generation models; it does not select a different classifier per model. Use separate profiles for different classifiers. Neither example guarantees a usable verdict: the chat endpoint must return the JSON and finish reason described above, and a thinking model may not meet that contract. Test both allowed and denied actions before relying on a setup. The [small-sample classifier report](reports/safety-classifiers-2026-12.md) describes observed trade-offs, not a safety guarantee. Local inference still sends the review context to the configured endpoint.
+
 For Decisions APIs, one request carries shared evidence and one named choice per proposed call. The relay binds answers by its own question IDs, not response order. Each answer must include exactly the three requested labels with finite probabilities in `[0, 1]`, summing to 1 within 0.001 for rounding, and select a highest-probability label. Missing, duplicate or unknown IDs, invalid probabilities, or a refusal make the whole batch unavailable. A valid `uncertain` or below-threshold `not_flagged` makes only that call unavailable. No other classifier is tried on failure.
 
 Use Claude Code v2.1.345 or later for acceptance testing. Start a test session with `--permission-mode auto` and check **Auto mode server** under `/status` before and after a tool call that requires review. See the [Claude Code gateway guide](https://code.claude.com/docs/en/llm-gateway-protocol#debug-auto-mode-checks) for client prerequisites. The `auto` permission mode, an enabled status or a successful Read alone does not prove that Claude Code sent a review request or consumed the verdict. Check the relay's `review_requested` record and the actual tool outcome. See [Auto Mode verification](verification.md#auto-mode-tool-review) for tested combinations and gaps.
