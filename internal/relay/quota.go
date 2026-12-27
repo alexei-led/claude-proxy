@@ -124,6 +124,17 @@ func newQuotas(config *Config) *quotas {
 	return state
 }
 
+// polled counts the accounts that a snapshot read can poll at the same time.
+func (q *quotas) polled() int {
+	count := 0
+	for _, meter := range q.meters {
+		if meter.provider == quotaSynthetic {
+			count++
+		}
+	}
+	return count
+}
+
 // quotaProvider names the plan meter of an upstream, or returns "".
 func quotaProvider(route *upstream) string {
 	switch route.mode {

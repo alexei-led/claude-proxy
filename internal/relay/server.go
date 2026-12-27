@@ -68,11 +68,9 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 		// for a verdict, even when both endpoints use the same host.
 		server.classifierTransport = newTransport(config.MaxInflight(), classifierTimeout)
 	}
-	for _, meter := range server.quotas.meters {
-		if meter.provider == quotaSynthetic && server.quotaTransport == nil {
-			// A poll must not take a connection from a generation, or wait for one.
-			server.quotaTransport = newTransport(1, quotaPollTimeout)
-		}
+	if polled := server.quotas.polled(); polled > 0 {
+		// A poll must not take a connection from a generation, or wait for one.
+		server.quotaTransport = newTransport(polled, quotaPollTimeout)
 	}
 	if config.cacheDiag {
 		server.cacheDiag = newCacheDiagnostics()

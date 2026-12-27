@@ -53,7 +53,12 @@ func quotaRelay(t *testing.T, logs io.Writer, upstream func(*http.Request) *http
 		reply.Request = r
 		return reply, nil
 	})
-	server.transport.RegisterProtocol("https", fake)
+	server.transport.RegisterProtocol("https", reviewRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == syntheticHost {
+			t.Error("a quota poll used the generation transport")
+		}
+		return fake(r)
+	}))
 	server.quotaTransport.RegisterProtocol("https", fake)
 	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 	server.quotas.now = func() time.Time { return now }
@@ -267,23 +272,24 @@ func jsonNumber(value int64) string {
 }
 
 func TestSyntheticPoll(t *testing.T) {
+	const unknownShape = "unknown_shape"
 	for _, tc := range []struct {
-		name  string
-		reply func() *http.Response
+		name, category string
+		reply          func() *http.Response
 	}{
-		{"unauthorized", func() *http.Response { return upstreamReply(http.StatusUnauthorized, syntheticQuotas, nil) }},
-		{"moved", func() *http.Response {
+		{"unauthorized", "http_401", func() *http.Response { return upstreamReply(http.StatusUnauthorized, syntheticQuotas, nil) }},
+		{"moved", "http_302", func() *http.Response {
 			return upstreamReply(http.StatusFound, "", headers("Location", "https://other.invalid/"))
 		}},
-		{"malformed", func() *http.Response { return upstreamReply(http.StatusOK, "<html>", nil) }},
-		{"no weekly budget", func() *http.Response {
+		{"malformed", unknownShape, func() *http.Response { return upstreamReply(http.StatusOK, "<html>", nil) }},
+		{"no weekly budget", unknownShape, func() *http.Response {
 			return upstreamReply(http.StatusOK, `{"subscription":{"limit":135,"requests":0}}`, nil)
 		}},
-		{"null budget", func() *http.Response { return upstreamReply(http.StatusOK, `{"planWeeklyLimit":null}`, nil) }},
-		{"changed type", func() *http.Response {
+		{"null budget", unknownShape, func() *http.Response { return upstreamReply(http.StatusOK, `{"planWeeklyLimit":null}`, nil) }},
+		{"changed type", unknownShape, func() *http.Response {
 			return upstreamReply(http.StatusOK, `{"planWeeklyLimit":{"percentRemaining":"62%"}}`, nil)
 		}},
-		{"impossible share", func() *http.Response {
+		{"impossible share", unknownShape, func() *http.Response {
 			return upstreamReply(http.StatusOK, `{"planWeeklyLimit":{"percentRemaining":162}}`, nil)
 		}},
 	} {
@@ -298,7 +304,7 @@ func TestSyntheticPoll(t *testing.T) {
 			_ = quotaEntry(t, server, quotaSynthetic)
 			*now = now.Add(quotaPollEvery)
 			_ = quotaEntry(t, server, quotaSynthetic)
-			if records := jsonRecords(t, &logs, "quota poll failed"); calls != 2 || len(records) != 1 || records[0]["upstream"] != quotaSynthetic || records[0]["category"] == "" {
+			if records := jsonRecords(t, &logs, "quota poll failed"); calls != 2 || len(records) != 1 || records[0]["upstream"] != quotaSynthetic || records[0]["category"] != tc.category {
 				t.Fatalf("calls=%d records=%v", calls, records)
 			}
 			next = func() *http.Response { return upstreamReply(http.StatusOK, syntheticQuotas, nil) }

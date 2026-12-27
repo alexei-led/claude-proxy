@@ -103,7 +103,7 @@ Readings are in memory, for one proxy process. They are lost when the process st
 
 The proxy reads `x-codex-primary-*` and `x-codex-secondary-*` (`used-percent`, `window-minutes`, `reset-at`) from each reply, also from errors such as 429.
 A reply without these headers does not change the reading.
-If you sign in to a different account in the same Codex or Pi store, the proxy removes the reading of the old account.
+If you sign in with a different ChatGPT account ID in the same Codex or Pi store, the proxy removes the reading of the old account.
 Use of the account by the Codex CLI, or through a different proxy, is not visible until the next reply through this proxy.
 Other `x-codex-<limit>-*` headers are for limits that the proxy cannot match to a model ID. It ignores them.
 `chatgpt_plan` uses a different endpoint. If that endpoint does not send the headers, the account stays `no_reading`. If you register a different account in the same directory, restart the proxy.
