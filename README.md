@@ -50,6 +50,6 @@ For [personal and work accounts on one broker](docs/chatgpt-plan.md#personal-and
 
 ## Documentation
 
-[ChatGPT subscription quickstart](docs/chatgpt-plan.md) · [Native providers and mixed routing](docs/integration.md) · [Configuration reference](docs/configuration.md) · [Architecture](docs/design.md) · [Verification and live-test coverage](docs/verification.md)
+[ChatGPT subscription quickstart](docs/chatgpt-plan.md) · [Native providers and mixed routing](docs/integration.md) · [Configuration reference](docs/configuration.md) · [Quota endpoint](docs/quota.md) · [Architecture](docs/design.md) · [Verification and live-test coverage](docs/verification.md)
 
 [Build and contribute](CONTRIBUTING.md) · [Release notes](https://github.com/alexei-led/claude-proxy/releases) · [MIT license](LICENSE)

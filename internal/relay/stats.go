@@ -239,8 +239,8 @@ func (s *Server) logStats(ctx context.Context, last, current map[routeKey]routeC
 	}
 	registered, uncertain, requests := s.Clients()
 	for _, key := range sortedKeys(current) {
-		if key.path == kindModels {
-			continue // catalog reads are local and say nothing about providers
+		if key.path == kindModels || key.path == kindQuota {
+			continue // these reads are local and say nothing about traffic
 		}
 		delta := current[key].minus(last[key])
 		if delta.requests == 0 {

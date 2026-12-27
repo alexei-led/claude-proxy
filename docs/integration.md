@@ -51,6 +51,7 @@ For a source build, use `bin/claude-proxy` at the command paths below.
 | -------------------------------------------------- | --------------------------------------------------------------- |
 | [personal.json](../examples/personal.json)         | Direct Anthropic subscription and separately declared providers |
 | [work.json](../examples/work.json)                 | Company endpoint placeholder and independent provider keys      |
+| [synthetic.json](../examples/synthetic.json)       | Anthropic subscription and a Synthetic plan with a [quota reading](quota.md) |
 | [model-proxy-router.json](../examples/model-proxy-router.json) | Two native models and explicit tier routes                     |
 
 Make sure that every endpoint and model ID matches an authorized destination.

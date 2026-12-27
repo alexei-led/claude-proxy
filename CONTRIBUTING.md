@@ -143,6 +143,7 @@ Current evidence and open gates belong in [verification](docs/verification.md#re
 | `README.md`                            | Front page: purpose, problem and visual overview |
 | `docs/integration.md`                  | User guide: setup and rollback |
 | `docs/configuration.md`                | Schema, authentication, HTTP behavior and limits |
+| `docs/quota.md`                        | Quota endpoint contract for local clients        |
 | `docs/design.md`                       | Boundaries and design constraints                |
 | `docs/verification.md`                 | Test evidence, gaps and readiness                |
 | `docs/plans/implement-claude-proxy.md` | Remaining implementation work |
