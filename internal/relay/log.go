@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// LevelTrace marks records with no troubleshooting value: successful catalog
-// and token-count requests without retries, and expected rejections.
+// LevelTrace marks records with no troubleshooting value: successful catalog,
+// quota and token-count requests without retries, and expected rejections.
 const LevelTrace = slog.LevelDebug - 4
 
 const (

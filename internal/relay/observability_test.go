@@ -390,6 +390,7 @@ func TestStatsSummaryLogsOnlyNewTraffic(t *testing.T) {
 	record(kindMessages, outcomeUpstreamErr, 80*time.Millisecond, tokenCounts{})
 	record(kindMessages, outcomeClientClosed, 0, tokenCounts{})
 	record(kindModels, outcomeOK, 0, tokenCounts{})
+	record(kindQuota, outcomeOK, 0, tokenCounts{})
 	relay.SetClients(2, true)
 	first := relay.stats.copyRoutes()
 	relay.logStats(t.Context(), map[routeKey]routeCounts{}, first, time.Minute)

@@ -32,6 +32,7 @@ const statusClientClosed = 499
 // Server owns one profile's immutable routes and bounded transport.
 type Server struct {
 	classifierTransport *http.Transport
+	quotaTransport      *http.Transport // nil without a polled quota
 	config              *Config
 	logger              *slog.Logger
 	transport           *http.Transport
@@ -44,6 +45,7 @@ type Server struct {
 	trackingUncertain   bool
 	catalog             []byte
 	stats               *stats
+	quotas              *quotas
 	cacheSalt           string
 	cacheDiag           *cacheDiagnostics // nil unless runtime.cache_diagnostics is set
 	marks               *returnMarks
@@ -59,12 +61,16 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 		config: config, logger: logger, transport: newTransport(config.MaxInflight(), config.ResponseHeaderWait()),
 		proxies: make(map[*url.URL]*httputil.ReverseProxy), slots: make(chan struct{}, config.MaxInflight()),
 		catalog: catalog(config), stats: newStats(time.Now()), statsEvery: statsInterval, cacheSalt: rand.Text(),
-		marks: newReturnMarks(), streamIdle: streamIdleTimeout,
+		marks: newReturnMarks(), streamIdle: streamIdleTimeout, quotas: newQuotas(config),
 	}
 	if config.classifier != nil {
 		// A classified stream can hold a generation connection while it waits
 		// for a verdict, even when both endpoints use the same host.
 		server.classifierTransport = newTransport(config.MaxInflight(), classifierTimeout)
+	}
+	if polled := server.quotas.polled(); polled > 0 {
+		// A poll must not take a connection from a generation, or wait for one.
+		server.quotaTransport = newTransport(polled, quotaPollTimeout)
 	}
 	if config.cacheDiag {
 		server.cacheDiag = newCacheDiagnostics()
@@ -109,7 +115,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	method := http.MethodPost
-	if kind == kindModels {
+	if kind == kindModels || kind == kindQuota {
 		method = http.MethodGet
 	}
 	if r.Method != method {
@@ -121,6 +127,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		summary.Header().Set("Content-Type", mediaJSON)
 		summary.Header().Set("Cache-Control", "no-store")
 		_, _ = summary.Write(s.catalog)
+		return
+	}
+	if kind == kindQuota {
+		s.serveQuota(summary, r)
 		return
 	}
 	s.lifecycle.Lock()
@@ -298,6 +308,8 @@ func pathKind(r *http.Request) string {
 	switch r.URL.Path {
 	case modelsPath:
 		return kindModels
+	case quotaPath:
+		return kindQuota
 	case messagesPath:
 		return kindMessages
 	case countTokensPath:

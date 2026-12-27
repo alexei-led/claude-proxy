@@ -51,6 +51,7 @@ For a source build, use `bin/claude-proxy` at the command paths below.
 | -------------------------------------------------- | --------------------------------------------------------------- |
 | [personal.json](../examples/personal.json)         | Direct Anthropic subscription and separately declared providers |
 | [work.json](../examples/work.json)                 | Company endpoint placeholder and independent provider keys      |
+| [synthetic.json](../examples/synthetic.json)       | Anthropic subscription and a Synthetic plan with a [quota reading](quota.md) |
 | [model-proxy-router.json](../examples/model-proxy-router.json) | Two native models and explicit tier routes                     |
 
 Make sure that every endpoint and model ID matches an authorized destination.
@@ -216,7 +217,7 @@ Use this mode if you need the same managed client to survive a planned configura
    claude-proxy restart --config "$proxy_config"
    ```
 
-4. After `restart` returns broker information successfully, send the next request from the same client. If restart reports an active request, wait for that request to finish or cancel it in the client before trying again. The broker does not replay it. If restart refuses the edit, `status` still reports the serving snapshot. If the control connection fails during restart, check `status` before trying again.
+4. After `restart` returns broker information successfully, send the next request from the same client. If restart reports an active request, wait for that request to finish or cancel it in the client before trying again. A [quota read](quota.md) can also cause this for up to 3 seconds. The broker does not replay it. If restart refuses the edit, `status` still reports the serving snapshot. If the control connection fails during restart, check `status` before trying again.
 
 This command is only an in-process configuration reload. It holds the listener open and does not replace the binary, recover a crashed broker or resume an interrupted stream. To change the binary, local token or fixed address, exit all clients before stopping the broker and relaunch them with `run` after the change. If the broker dies or its ownership cannot be verified, do not send the retained token to that address from an old client. A listening port alone is not proof of ownership. `connect` verifies ownership only when it starts a client. It does not protect a client that is already running.
 

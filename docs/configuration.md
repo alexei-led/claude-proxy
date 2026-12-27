@@ -224,7 +224,7 @@ The label is not a model prefix.
 Endpoint URLs need an absolute path and host.
 HTTPS is required, except for HTTP at a literal loopback IP.
 User information, query strings and fragments are invalid.
-The proxy does not infer paths, add `/v1` or follow redirects.
+The proxy does not infer paths, add `/v1` or follow redirects. The [Synthetic quota URL](quota.md#synthetic) is fixed and is not in the configuration.
 It uses system TLS trust and ignores ambient HTTP proxy variables.
 
 ### Models
@@ -340,12 +340,16 @@ The relay re-encodes only the JSON around the changed blocks, without whitespace
 | Request                          | Result                                               |
 | -------------------------------- | ---------------------------------------------------- |
 | `GET /v1/models`                 | Complete sorted local catalog                        |
+| `GET /_proxy/quota`              | [Plan quota snapshot](quota.md) per account          |
 | `POST /v1/messages`              | Request to the exact configured Messages URL         |
 | `POST /v1/messages/count_tokens` | Request to the configured counting URL, or local 404 |
 
 The catalog accepts `limit=1000` but does not paginate.
 It returns native IDs, display names and `has_more: false`.
 It uses `Cache-Control: no-store` and makes no upstream call.
+
+The quota snapshot has the same access rules as the catalog. It sends no model request.
+If an upstream uses the host `api.synthetic.new`, a read can poll the Synthetic quota endpoint. See [quota](quota.md#synthetic).
 
 POSTs require `application/json` and identity or absent Content-Encoding.
 A request needs one top-level, nonempty string `model`.
@@ -403,13 +407,14 @@ Most limits are implementation constants. Forwarding concurrency is configurable
 | Upstream body silence         | 10 minutes without a byte                                            |
 | One blocked client write      | 10 minutes                                                           |
 | Graceful shutdown             | 30 seconds, then active connections close                            |
+| Synthetic quota poll          | 3 seconds, at most one per upstream per minute                       |
 
 There is no limit on the total length of a generation or stream.
 The relay aborts an upstream response that sends no bytes for 10 minutes. Each received byte restarts the wait. The request log shows `failure_cause` `idle_timeout`.
 A client that stops reading is disconnected after one write stays blocked for 10 minutes.
 Both free the forwarding slot. These two limits are fixed.
 A ChatGPT plan request that goes silent before any output gets a 504.
-Catalog requests do not use generation slots.
+Catalog and quota requests do not use generation slots.
 A disconnected client cancels its upstream request.
 
 ## Logs
@@ -421,13 +426,13 @@ Logs record lifecycle events, one record per request that deserves attention, an
 | `warn`  | Any failure except the expected rejections under `trace`: local rejection, capacity 429, provider error, timeout, broken stream, or failure of a requested tool review                                                                                     |
 | `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups                                                                                                                 |
 | `debug` | Detailed successful generation records                                                                                                                                                                       |
-| `trace` | Successful catalog requests and token counts without retries, and expected rejections: token counts for a model without a counting URL (404), and `HEAD` probes of unknown paths without the local key (401) |
+| `trace` | Successful catalog requests, quota reads and token counts without retries, and expected rejections: token counts for a model without a counting URL (404), and `HEAD` probes of unknown paths without the local key (401) |
 
 A setting shows its level and everything above it. The defaults are `debug` in a foreground terminal and `info` in a managed broker; `runtime.log_level` overrides both.
 
 ### Request records
 
-Each record has the profile, relay request ID, method, path kind (`messages`, `count_tokens`, `models` or `unknown`), status, outcome and elapsed time. The short success record at `info` also has the route and retry details, if applicable. Detailed records include byte counts. Reviewed requests also report `review_requested`. `review_failure` and `classifier_http_status` distinguish classifier failure from generation failure; `review_abstained` counts valid decisions that produced no verdict. These fields omit evidence, tokens, URLs and raw classifier replies. Other fields appear only when they apply:
+Each record has the profile, relay request ID, method, path kind (`messages`, `count_tokens`, `models`, `quota` or `unknown`), status, outcome and elapsed time. The short success record at `info` also has the route and retry details, if applicable. Detailed records include byte counts. Reviewed requests also report `review_requested`. `review_failure` and `classifier_http_status` distinguish classifier failure from generation failure; `review_abstained` counts valid decisions that produced no verdict. These fields omit evidence, tokens, URLs and raw classifier replies. Other fields appear only when they apply:
 
 | Field                                                                      | Meaning                                                                                                             |
 | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -481,7 +486,7 @@ Each server counts requests per path, model and upstream from its start: outcome
 
 - `status` returns the counts since start or the last successful fixed-endpoint restart in its `stats` field. It also returns current `registered_clients`, `active_requests` and `tracking_uncertain` values. Traffic summaries include these current values too.
 - Registered clients are processes launched through `claude-proxy run` or `connect`, including clients of a foreground server. They may be waiting for input or tools. Direct, manually configured clients are not registered; the display marks that limit. Active requests include direct clients and live streams, not idle HTTP connections. A `tracking_uncertain` value of `true` means at least one registered process could not be verified.
-- Every 5 minutes, and once at shutdown, the log gets one `info` summary per route that had traffic in that period. Intervals without new traffic emit no summary. Catalog reads are left out. An idle live view does not redisplay these historical summaries; its current counts remain visible.
+- Every 5 minutes, and once at shutdown, the log gets one `info` summary per route that had traffic in that period. Intervals without new traffic emit no summary. Catalog and quota reads are left out. An idle live view does not redisplay these historical summaries; its current counts remain visible.
 
 ### Credential records
 

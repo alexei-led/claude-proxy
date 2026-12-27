@@ -244,6 +244,7 @@ func (s *Server) servePlan(w *responseSummary, r *http.Request, id string, route
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	s.quotas.observe(route.label, access.HistoryScope, resp.Header)
 	if id := upstreamRequestID(resp.Header); id != "" {
 		w.Header().Set("Request-Id", id)
 	}

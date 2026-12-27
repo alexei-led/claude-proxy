@@ -14,8 +14,10 @@ const (
 	modelsPath          = "/v1/models"
 	messagesPath        = "/v1/messages"
 	countTokensPath     = "/v1/messages/count_tokens" // #nosec G101 -- Protocol path, not a credential.
+	quotaPath           = "/_proxy/quota"
 	kindUnknown         = "unknown"
 	kindModels          = "models"
+	kindQuota           = "quota"
 	kindMessages        = "messages"
 	kindCountTokens     = "count_tokens"
 	invalidRequestError = "invalid_request_error"

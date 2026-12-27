@@ -44,7 +44,7 @@ sequenceDiagram
 
 This diagram shows successful native Messages forwarding.
 The proxy authenticates the request, resolves the exact model ID and adds route credentials.
-Catalog requests stay local.
+Catalog requests stay local. A [quota read](quota.md) sends no model request.
 The local key never reaches the upstream.
 The [authentication reference](configuration.md#authentication) defines credential filtering.
 Cancellation and broken-stream behavior are defined by boundary C3.
@@ -71,6 +71,7 @@ One case breaks "written back before use". If the write fails, the proxy serves 
 | `internal/relay/auth.go`                  | Local token comparison and outbound credentials                                    |
 | `internal/relay/server.go`                | HTTP boundary, request limits and exact model lookup                               |
 | `internal/relay/catalog.go`               | Complete local model catalog                                                       |
+| `internal/relay/quota.go`                 | Last plan quota reading per upstream and its local snapshot                        |
 | `internal/relay/forward.go`               | ReverseProxy, shared transport and response filtering                              |
 | `internal/chatgpt`                        | Loopback sign-in, identity, account storage, refresh and Codex/Pi credential reuse |
 | `internal/relay/plan.go`                  | Translate `chatgpt_plan` and `codex_oauth` requests and streams                    |
@@ -120,6 +121,8 @@ The transport uses system TLS trust.
 It ignores ambient forward-proxy variables.
 The transport never replays a request by itself: the body is not replayable.
 The proxy does not follow redirects.
+
+A read of the [quota snapshot](quota.md) can start one GET request to a fixed Synthetic URL. This occurs only if the configuration has a Synthetic upstream. The request uses its own connection, so it does not delay a generation. The proxy reports quota. Routing policy stays in model-router (D5).
 
 An upstream may opt in to `retry`. The relay then re-sends a request only when the provider provably did not start generating: a 503 or 529 answer, or a failed connection dial. It never retries after the request left, such as a timeout or reset, because the provider may already have billed it.
 A retry happens before any response byte reaches the client, so a stream is never joined or repeated.
