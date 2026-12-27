@@ -35,6 +35,9 @@ func (s *Server) closeIdleConnections() {
 	if s.classifierTransport != nil {
 		s.classifierTransport.CloseIdleConnections()
 	}
+	if s.quotaTransport != nil {
+		s.quotaTransport.CloseIdleConnections()
+	}
 }
 
 func (s *Server) startStats(ctx context.Context) func() {

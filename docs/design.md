@@ -122,7 +122,7 @@ It ignores ambient forward-proxy variables.
 The transport never replays a request by itself: the body is not replayable.
 The proxy does not follow redirects.
 
-A quota read is the only call the proxy starts by itself. It goes to a fixed Synthetic URL, only when a local client reads the snapshot and the configuration has a Synthetic upstream. The proxy reports quota. Routing policy stays in model-router (D5).
+A read of the [quota snapshot](quota.md) can start one GET request to a fixed Synthetic URL. This occurs only if the configuration has a Synthetic upstream. The request uses its own connection, so it does not delay a generation. The proxy reports quota. Routing policy stays in model-router (D5).
 
 An upstream may opt in to `retry`. The relay then re-sends a request only when the provider provably did not start generating: a 503 or 529 answer, or a failed connection dial. It never retries after the request left, such as a timeout or reset, because the provider may already have billed it.
 A retry happens before any response byte reaches the client, so a stream is never joined or repeated.

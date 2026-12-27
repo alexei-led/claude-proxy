@@ -3,6 +3,7 @@
 `GET /_proxy/quota` returns the last known plan usage of each account behind this proxy.
 A local client, such as claude-model-router, can use it to avoid an account that is near its limit.
 The proxy only reports. It does not change a route because of quota.
+An account here is one upstream in the configuration. Two upstreams that use the same plan have separate readings.
 
 The endpoint is available in v0.10.0 and later. It needs no configuration.
 
@@ -12,6 +13,7 @@ The access rules are the same as for `GET /v1/models`:
 
 - Send the local access token once, in `X-Claude-Proxy-Key`. If it is missing or wrong, the reply is 401.
 - `Host` must be the listen address. `Origin` and `Sec-Fetch-*` headers are not permitted. If not, the reply is 403.
+- Do not send cookies, or credentials in the query string. If you do, the reply is 400.
 - Use `GET`. Other methods get 405.
 
 `claude-proxy run` and `connect` put the address in `ANTHROPIC_BASE_URL` and the token in `ANTHROPIC_CUSTOM_HEADERS`.
@@ -89,7 +91,7 @@ An unknown account is not an unused account. The reply never shows 0 for a value
 
 | `reason`      | Meaning                                                             |
 | ------------- | ------------------------------------------------------------------- |
-| `no_reading`  | The provider has sent no usable value since this proxy started      |
+| `no_reading`  | The provider has sent no usable value for the current sign-in since this proxy started |
 | `expired`     | Each known window passed its `resets_at`                            |
 | `unavailable` | The Synthetic poll failed and there is no earlier reading           |
 
@@ -101,9 +103,10 @@ Readings are in memory, for one proxy process. They are lost when the process st
 
 The proxy reads `x-codex-primary-*` and `x-codex-secondary-*` (`used-percent`, `window-minutes`, `reset-at`) from each reply, also from errors such as 429.
 A reply without these headers does not change the reading.
+If you sign in to a different account in the same Codex or Pi store, the proxy removes the reading of the old account.
 Use of the account by the Codex CLI, or through a different proxy, is not visible until the next reply through this proxy.
 Other `x-codex-<limit>-*` headers are for limits that the proxy cannot match to a model ID. It ignores them.
-`chatgpt_plan` uses a different endpoint. If that endpoint does not send the headers, the account stays `no_reading`.
+`chatgpt_plan` uses a different endpoint. If that endpoint does not send the headers, the account stays `no_reading`. If you register a different account in the same directory, restart the proxy.
 
 ## Synthetic
 

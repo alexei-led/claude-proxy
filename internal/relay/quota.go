@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -77,7 +78,8 @@ type quotaSnapshot struct {
 type quotaMeter struct {
 	label    string
 	provider string
-	key      string // only for a polled provider
+	key      string        // only for a polled provider
+	scope    func() string // the account signed in now; nil if it cannot change
 	models   []string
 
 	polling  sync.Mutex // one poll at a time; guards polledAt and failed
@@ -87,6 +89,7 @@ type quotaMeter struct {
 	mu         sync.Mutex // guards the reading; never held during a call
 	windows    []quotaWindow
 	observedAt time.Time
+	observedIn string // scope of the account that the reading belongs to
 }
 
 // quotas is the per-process quota state. Nothing is persisted.
@@ -108,6 +111,9 @@ func newQuotas(config *Config) *quotas {
 			if provider == quotaSynthetic {
 				meter.key = entry.upstream.key
 			}
+			if entry.upstream.codex != nil {
+				meter.scope = entry.upstream.codex.HistoryScope
+			}
 			state.meters[entry.label] = meter
 		}
 		meter.models = append(meter.models, id)
@@ -125,7 +131,7 @@ func quotaProvider(route *upstream) string {
 		return quotaCodex
 	case authBearer, authAPIKey:
 		// endpoint accepts plain HTTP for loopback only, so this is HTTPS.
-		if route.messages.Host == syntheticHost {
+		if strings.EqualFold(route.messages.Hostname(), syntheticHost) {
 			return quotaSynthetic
 		}
 	}
@@ -134,18 +140,18 @@ func quotaProvider(route *upstream) string {
 
 // observe keeps the plan windows of one upstream reply. A reply without them,
 // such as a gateway error, leaves the earlier reading in place.
-func (q *quotas) observe(label string, header http.Header) {
+func (q *quotas) observe(label, scope string, header http.Header) {
 	if meter := q.meters[label]; meter != nil {
 		if windows := codexWindows(header); len(windows) > 0 {
-			meter.store(windows, q.now())
+			meter.store(windows, scope, q.now())
 		}
 	}
 }
 
-func (m *quotaMeter) store(windows []quotaWindow, now time.Time) {
+func (m *quotaMeter) store(windows []quotaWindow, scope string, now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.windows, m.observedAt = windows, now
+	m.windows, m.observedIn, m.observedAt = windows, scope, now
 }
 
 // codexWindows reads the header names that the Codex client reads. Other
@@ -252,10 +258,10 @@ func (s *Server) pollSynthetic(ctx context.Context, meter *quotaMeter) {
 	windows, err := s.fetchSynthetic(ctx, meter.key)
 	meter.polledAt = now
 	if err == nil {
-		meter.store(windows, now)
+		meter.store(windows, "", now)
 	} else if !meter.failed && s.logger != nil {
 		// Report the change of state, not every failed poll.
-		s.logger.LogAttrs(ctx, slog.LevelWarn, "quota poll failed", slog.String("upstream", meter.label), slog.String("cause", err.Error()))
+		s.logger.LogAttrs(ctx, slog.LevelWarn, "quota poll failed", slog.String("upstream", meter.label), slog.String("category", err.Error()))
 	}
 	meter.failed = err != nil
 }
@@ -270,7 +276,7 @@ func (s *Server) fetchSynthetic(ctx context.Context, key string) ([]quotaWindow,
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("User-Agent", "claude-proxy")
 	// RoundTrip does not follow a redirect, so the key goes to this host only.
-	resp, err := s.transport.RoundTrip(req)
+	resp, err := s.quotaTransport.RoundTrip(req)
 	if err != nil {
 		return nil, errors.New(transportCause(err))
 	}
@@ -302,8 +308,13 @@ func (q *quotas) snapshot() quotaSnapshot {
 // account without one is unknown, which is not the same as unused.
 func (m *quotaMeter) account(now time.Time) quotaAccount {
 	m.mu.Lock()
-	windows, observedAt := m.windows, m.observedAt
+	windows, observedIn, observedAt := m.windows, m.observedIn, m.observedAt
 	m.mu.Unlock()
+	if len(windows) > 0 && m.scope != nil && m.scope() != observedIn {
+		// Another sign-in replaced the account. Its usage is not known yet, and
+		// a client that avoids the account would never correct the old reading.
+		windows = nil
+	}
 	entry := quotaAccount{Account: m.label, Provider: m.provider, Models: m.models, Status: quotaUnknown, Windows: []quotaWindow{}}
 	for _, window := range windows {
 		if window.ResetsAt == nil || window.ResetsAt.After(now) {

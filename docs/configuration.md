@@ -224,7 +224,7 @@ The label is not a model prefix.
 Endpoint URLs need an absolute path and host.
 HTTPS is required, except for HTTP at a literal loopback IP.
 User information, query strings and fragments are invalid.
-The proxy does not infer paths, add `/v1` or follow redirects. The fixed [Synthetic quota URL](quota.md#synthetic) is the one address that is not in the configuration.
+The proxy does not infer paths, add `/v1` or follow redirects. The [Synthetic quota URL](quota.md#synthetic) is fixed and is not in the configuration.
 It uses system TLS trust and ignores ambient HTTP proxy variables.
 
 ### Models
@@ -426,13 +426,13 @@ Logs record lifecycle events, one record per request that deserves attention, an
 | `warn`  | Any failure except the expected rejections under `trace`: local rejection, capacity 429, provider error, timeout, broken stream, or failure of a requested tool review                                                                                     |
 | `info`  | Lifecycle, 5-minute summaries, successful generations, retried token counts, client hang-ups                                                                                                                 |
 | `debug` | Detailed successful generation records                                                                                                                                                                       |
-| `trace` | Successful catalog requests and token counts without retries, and expected rejections: token counts for a model without a counting URL (404), and `HEAD` probes of unknown paths without the local key (401) |
+| `trace` | Successful catalog requests, quota reads and token counts without retries, and expected rejections: token counts for a model without a counting URL (404), and `HEAD` probes of unknown paths without the local key (401) |
 
 A setting shows its level and everything above it. The defaults are `debug` in a foreground terminal and `info` in a managed broker; `runtime.log_level` overrides both.
 
 ### Request records
 
-Each record has the profile, relay request ID, method, path kind (`messages`, `count_tokens`, `models` or `unknown`), status, outcome and elapsed time. The short success record at `info` also has the route and retry details, if applicable. Detailed records include byte counts. Reviewed requests also report `review_requested`. `review_failure` and `classifier_http_status` distinguish classifier failure from generation failure; `review_abstained` counts valid decisions that produced no verdict. These fields omit evidence, tokens, URLs and raw classifier replies. Other fields appear only when they apply:
+Each record has the profile, relay request ID, method, path kind (`messages`, `count_tokens`, `models`, `quota` or `unknown`), status, outcome and elapsed time. The short success record at `info` also has the route and retry details, if applicable. Detailed records include byte counts. Reviewed requests also report `review_requested`. `review_failure` and `classifier_http_status` distinguish classifier failure from generation failure; `review_abstained` counts valid decisions that produced no verdict. These fields omit evidence, tokens, URLs and raw classifier replies. Other fields appear only when they apply:
 
 | Field                                                                      | Meaning                                                                                                             |
 | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |

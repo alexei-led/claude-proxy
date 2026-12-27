@@ -318,8 +318,8 @@ On 2026-12-22, with the user's approval, synthetic requests ran through `~/.code
 ## Quota endpoint for v0.10.0
 
 - **Contract:** `TestQuotaSnapshotContract` sends Codex replies (200, 429 and a 503 without quota headers) and a Synthetic poll through fake providers. It compares the endpoint with `testdata/quota-v1.json` byte for byte. It also checks that the reply and the log have no key, balance, request limit, account ID or provider error text.
-- **Unknown values:** Tests cover missing, non-numeric, negative and out-of-range values, expired windows, a failed or changed Synthetic reply, and a poll shared by concurrent readers.
-- **Live, 2026-12-27:** An isolated build of this change sent one short `gpt-6-luna` request on a personal Codex login. The reply had `x-codex-primary-*` and `x-codex-secondary-*` headers. `primary` was a 604800-second window. `secondary` had no reset time and the endpoint left it out. One poll of the Synthetic quota endpoint gave a weekly reading. Values were not recorded.
+- **Unknown values:** Tests cover missing, non-numeric, negative and out-of-range values, expired windows, a failed or changed Synthetic reply, a poll without an answer, a poll shared by concurrent readers, and a new sign-in under the same upstream.
+- **Live, 2026-12-27:** An isolated build of this change, before the review fixes, sent one short `gpt-6-luna` request on a personal Codex login. The reply had `x-codex-primary-*` and `x-codex-secondary-*` headers. `primary` was a 604800-second window. `secondary` had no reset time and the endpoint left it out. A poll of the Synthetic quota endpoint gave a weekly reading, also after the review fixes. Values were not recorded.
 - **Older proxy, 2026-12-27:** An isolated v0.9.0 process answered the path with a local 404.
 - **Not verified:** A live 429 with quota headers, quota headers on `chatgpt_plan`, and the limit families that the proxy ignores.
 

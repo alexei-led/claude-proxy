@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -23,10 +25,11 @@ const (
 )
 
 // quotaRelay serves three Codex accounts, one Synthetic account and one route
-// without a plan meter. upstream answers every HTTPS call.
-func quotaRelay(t *testing.T, logs io.Writer, upstream func(*http.Request) *http.Response) (*Server, *time.Time) {
+// without a plan meter. upstream answers every HTTPS call; nil means that the
+// call ended with its context. store is the shared Codex credential file.
+func quotaRelay(t *testing.T, logs io.Writer, upstream func(*http.Request) *http.Response) (server *Server, clock *time.Time, store string) {
 	t.Helper()
-	store := writeFixture(t, "auth.json", codexCLIStore(t, codexToken(t, time.Now().Add(time.Hour))), 0o600)
+	store = writeFixture(t, "auth.json", codexCLIStore(t, codexToken(t, time.Now().Add(time.Hour))), 0o600)
 	key := writeFixture(t, "synthetic", quotaSecret, 0o600)
 	codex := `{"messages_url":"` + codexEndpoint + `","auth":{"mode":"codex_oauth","credential_file":"` + store + `"}},`
 	config, err := LoadConfig(configFixture(t, func(body string) string {
@@ -40,16 +43,21 @@ func quotaRelay(t *testing.T, logs io.Writer, upstream func(*http.Request) *http
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := NewServer(config, slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: LevelTrace})))
+	server = NewServer(config, slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: LevelTrace})))
 	t.Cleanup(server.closeIdleConnections)
-	server.transport.RegisterProtocol("https", reviewRoundTripper(func(r *http.Request) (*http.Response, error) {
+	fake := reviewRoundTripper(func(r *http.Request) (*http.Response, error) {
 		reply := upstream(r)
+		if reply == nil {
+			return nil, r.Context().Err()
+		}
 		reply.Request = r
 		return reply, nil
-	}))
+	})
+	server.transport.RegisterProtocol("https", fake)
+	server.quotaTransport.RegisterProtocol("https", fake)
 	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 	server.quotas.now = func() time.Time { return now }
-	return server, &now
+	return server, &now, store
 }
 
 func upstreamReply(status int, body string, header http.Header) *http.Response {
@@ -98,7 +106,7 @@ func TestQuotaSnapshotContract(t *testing.T) {
 	const balance = "731.55"
 	var reply func() *http.Response
 	var logs bytes.Buffer
-	server, now := quotaRelay(t, &logs, func(r *http.Request) *http.Response {
+	server, now, _ := quotaRelay(t, &logs, func(r *http.Request) *http.Response {
 		if r.URL.Host != syntheticHost {
 			return reply()
 		}
@@ -191,11 +199,12 @@ func TestCodexWindows(t *testing.T) {
 }
 
 func TestQuotaExpiredWindows(t *testing.T) {
-	server, now := quotaRelay(t, io.Discard, func(*http.Request) *http.Response {
+	server, now, _ := quotaRelay(t, io.Discard, func(*http.Request) *http.Response {
 		return upstreamReply(http.StatusOK, syntheticQuotas, nil)
 	})
+	scope := server.config.models["gpt-work"].upstream.codex.HistoryScope()
 	reset := func(after time.Duration) string { return jsonNumber(now.Add(after).Unix()) }
-	server.quotas.observe("codex-work", headers(
+	server.quotas.observe("codex-work", scope, headers(
 		"x-codex-primary-used-percent", "90", "x-codex-primary-reset-at", reset(time.Hour),
 		"x-codex-secondary-used-percent", "20", "x-codex-secondary-reset-at", reset(2*time.Hour)))
 	*now = now.Add(time.Hour)
@@ -205,6 +214,50 @@ func TestQuotaExpiredWindows(t *testing.T) {
 	*now = now.Add(time.Hour)
 	if entry := quotaEntry(t, server, "codex-work"); entry.Status != quotaUnknown || entry.Reason != quotaExpired || len(entry.Windows) != 0 || entry.ObservedAt != nil {
 		t.Fatalf("entry=%+v", entry)
+	}
+}
+
+// A new sign-in under the same upstream must not inherit the old usage.
+func TestQuotaFollowsSignIn(t *testing.T) {
+	server, _, store := quotaRelay(t, io.Discard, func(*http.Request) *http.Response {
+		return upstreamReply(http.StatusOK, syntheticQuotas, nil)
+	})
+	source := server.config.models["gpt-work"].upstream.codex
+	first := source.HistoryScope()
+	full := headers("x-codex-primary-used-percent", "100", "x-codex-primary-window-minutes", "10080")
+	server.quotas.observe("codex-work", first, full)
+	if entry := quotaEntry(t, server, "codex-work"); entry.Status != quotaOK {
+		t.Fatalf("entry=%+v", entry)
+	}
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":` + jsonNumber(time.Now().Add(time.Hour).Unix()) + `,"https://api.openai.com/auth":{"chatgpt_account_id":"other-account"}}`))
+	login := strings.ReplaceAll(codexCLIStore(t, "e30."+claims+".signature"), codexTestAccount, "other-account")
+	if err := os.WriteFile(store, []byte(login), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if second := source.HistoryScope(); second == "" || second == first {
+		t.Fatal("the fixture did not change the account")
+	}
+	if entry := quotaEntry(t, server, "codex-work"); entry.Status != quotaUnknown || entry.Reason != quotaNoReading {
+		t.Fatalf("entry=%+v", entry)
+	}
+}
+
+func TestQuotaProvider(t *testing.T) {
+	for _, tc := range []struct{ mode, url, want string }{
+		{codexMode, codexEndpointDefault, quotaCodex},
+		{planMode, planEndpoint, quotaCodex},
+		{authBearer, "https://api.synthetic.new/anthropic/v1/messages", quotaSynthetic},
+		{authAPIKey, "https://API.synthetic.new:443/anthropic/v1/messages", quotaSynthetic},
+		{authBearer, "https://api.synthetic.new.example.com/v1/messages", ""},
+		{authOAuth, "https://api.synthetic.new/anthropic/v1/messages", ""},
+	} {
+		target, err := endpoint(tc.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := quotaProvider(&upstream{mode: tc.mode, messages: target}); got != tc.want {
+			t.Errorf("%s %s = %q, want %q", tc.mode, tc.url, got, tc.want)
+		}
 	}
 }
 
@@ -237,7 +290,7 @@ func TestSyntheticPoll(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			calls, next := 0, tc.reply
-			server, now := quotaRelay(t, &logs, func(*http.Request) *http.Response { calls++; return next() })
+			server, now, _ := quotaRelay(t, &logs, func(*http.Request) *http.Response { calls++; return next() })
 			if entry := quotaEntry(t, server, quotaSynthetic); entry.Status != quotaUnknown || entry.Reason != quotaUnavailable || len(entry.Windows) != 0 {
 				t.Fatalf("entry=%+v", entry)
 			}
@@ -245,7 +298,7 @@ func TestSyntheticPoll(t *testing.T) {
 			_ = quotaEntry(t, server, quotaSynthetic)
 			*now = now.Add(quotaPollEvery)
 			_ = quotaEntry(t, server, quotaSynthetic)
-			if records := jsonRecords(t, &logs, "quota poll failed"); calls != 2 || len(records) != 1 || records[0]["upstream"] != quotaSynthetic {
+			if records := jsonRecords(t, &logs, "quota poll failed"); calls != 2 || len(records) != 1 || records[0]["upstream"] != quotaSynthetic || records[0]["category"] == "" {
 				t.Fatalf("calls=%d records=%v", calls, records)
 			}
 			next = func() *http.Response { return upstreamReply(http.StatusOK, syntheticQuotas, nil) }
@@ -262,9 +315,18 @@ func TestSyntheticPoll(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a silent provider does not block a reader", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			server, _, _ := quotaRelay(t, io.Discard, func(r *http.Request) *http.Response { <-r.Context().Done(); return nil })
+			start := time.Now()
+			if entry := quotaEntry(t, server, quotaSynthetic); entry.Reason != quotaUnavailable || time.Since(start) != quotaPollTimeout {
+				t.Fatalf("entry=%+v after %s", entry, time.Since(start))
+			}
+		})
+	})
 	t.Run("concurrent readers share one poll", func(t *testing.T) {
 		calls := 0
-		server, _ := quotaRelay(t, io.Discard, func(*http.Request) *http.Response {
+		server, _, _ := quotaRelay(t, io.Discard, func(*http.Request) *http.Response {
 			calls++
 			return upstreamReply(http.StatusOK, syntheticQuotas, nil)
 		})

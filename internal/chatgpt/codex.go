@@ -209,6 +209,16 @@ func (s *CodexSource) Access(ctx context.Context) (CodexGrant, error) {
 	return s.grant(credential), nil
 }
 
+// HistoryScope identifies the account that the store holds now, without a
+// refresh. It is empty when the store cannot be read.
+func (s *CodexSource) HistoryScope() string {
+	credential, err := s.current()
+	if err != nil {
+		return ""
+	}
+	return s.grant(credential).HistoryScope
+}
+
 func (s *CodexSource) current() (codexCredential, error) {
 	credential, err := readCodexCredential(s.file, s.credential)
 	if err != nil || credential.format != s.format {

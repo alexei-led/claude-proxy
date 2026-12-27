@@ -32,6 +32,7 @@ const statusClientClosed = 499
 // Server owns one profile's immutable routes and bounded transport.
 type Server struct {
 	classifierTransport *http.Transport
+	quotaTransport      *http.Transport // nil without a polled quota
 	config              *Config
 	logger              *slog.Logger
 	transport           *http.Transport
@@ -66,6 +67,12 @@ func NewServer(config *Config, logger *slog.Logger) *Server {
 		// A classified stream can hold a generation connection while it waits
 		// for a verdict, even when both endpoints use the same host.
 		server.classifierTransport = newTransport(config.MaxInflight(), classifierTimeout)
+	}
+	for _, meter := range server.quotas.meters {
+		if meter.provider == quotaSynthetic && server.quotaTransport == nil {
+			// A poll must not take a connection from a generation, or wait for one.
+			server.quotaTransport = newTransport(1, quotaPollTimeout)
+		}
 	}
 	if config.cacheDiag {
 		server.cacheDiag = newCacheDiagnostics()
